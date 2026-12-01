@@ -14,6 +14,10 @@
 //              Tunable live with Ctrl+Opt+Cmd+= / Ctrl+Opt+Cmd+-.
 //   --batch    ms of motion to accumulate before sending (default 8)
 //   --park     Linux coords the cursor is parked at on hand-back, e.g. 1400,880
+//   --abs-motion  drive the cursor by absolute position instead of relative
+//              deltas. Removes compositor pointer acceleration, so speed is
+//              exact and crossing back at an edge is instant. Needs a single
+//              Linux output and the receiver's absolute pointer device.
 //   --debug    log motion deltas
 //
 // Hotkeys:   Ctrl+Option+Cmd+L      toggle control Mac <-> Linux
@@ -56,6 +60,11 @@ var speedStep = max(0.01, Double(opt("--speed-step", "0.05")) ?? 0.05)
 // high-refresh frame; the extra latency is imperceptible but it cuts one
 // packet per hardware event down to ~125/s.
 let batchMs = max(1.0, Double(opt("--batch", "8")) ?? 8)
+// Absolute pointer mode: the receiver plants the cursor at the position we
+// compute instead of replaying relative deltas, so the compositor's pointer
+// acceleration never enters the picture. Position (and therefore edge crossing)
+// is then exact at any speed. Requires the receiver's absolute pointer device.
+var absMotion = args.contains("--abs-motion")
 // Where the Linux cursor is parked when control returns to the Mac, in Linux pixels.
 // Pick a spot with no tabs or buttons under it, e.g. --park 1400,880
 let parkParts = opt("--park", "").split(separator: ",").compactMap { Double($0) }
@@ -154,7 +163,14 @@ let nonce = String(challenge.dropFirst("CHALLENGE ".count))
 let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
                                           using: SymmetricKey(data: Data(args[3].utf8)))
 sendSync("AUTH " + mac.map { String(format: "%02x", $0) }.joined())
-guard readLine(fp) == "OK" else { print("authentication failed (wrong token?)"); exit(1) }
+// The receiver appends its pointer capability to OK ("OK abs" / "OK rel"); an
+// older receiver sends a bare "OK", which simply means relative motion.
+let okLine = readLine(fp) ?? ""
+guard okLine.hasPrefix("OK") else { print("authentication failed (wrong token?)"); exit(1) }
+if absMotion && !okLine.contains("abs") {
+    print("receiver has no absolute pointer device (--no-abs?), using relative motion")
+    absMotion = false
+}
 print("connected to \(args[1])")
 
 // MARK: - clipboard sync
@@ -225,7 +241,7 @@ let modFlag: [Int64: CGEventFlags] = [
 var ignoreUntil = Date.distantPast  // ignore the synthetic movement our own cursor warp can cause
 var remote = false          // true while the Linux machine has control
 var armed = true            // false right after returning, until the cursor leaves the edge
-var rx = 0.0, ry = 0.0      // our estimate of the cursor position on the Linux screen
+var rx = 0.0, ry = 0.0      // true cursor position on the Linux screen, in Linux px
 var pin = CGPoint.zero      // where the Mac cursor is parked while Linux has control
 
 func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), hi) }
@@ -240,10 +256,25 @@ func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), 
 // what creates a dead zone for slow movement, so never drop the remainder.
 var pendDX = 0.0, pendDY = 0.0
 var flushScheduled = false
+var lastSentX = Int.min, lastSentY = Int.min
 
 @discardableResult
 func flushMotion() -> Bool {
     flushScheduled = false
+    if absMotion {
+        // Absolute mode: the receiver just plants the cursor where we say, on a
+        // device the compositor does not accelerate. `rx`/`ry` ARE the cursor
+        // position, so hitting the edge is known immediately and the return is
+        // not delayed by pointer-acceleration drift.
+        pendDX = 0; pendDY = 0
+        let fx = Int(clamp(rx / W, 0, 1) * 32767)
+        let fy = Int(clamp(ry / H, 0, 1) * 32767)
+        guard fx != lastSentX || fy != lastSentY else { return false }
+        lastSentX = fx; lastSentY = fy
+        if debug { print("flush P \(fx) \(fy)") }
+        send("P \(fx) \(fy)")
+        return true
+    }
     let dx = Int(pendDX)  // truncates toward zero, keeping the leftover's sign
     let dy = Int(pendDY)
     guard dx != 0 || dy != 0 else { return false }
@@ -266,6 +297,7 @@ func queueMotion(dx: Double, dy: Double) {
 func sendPos() {
     let fx = Int(clamp(rx / W, 0, 1) * 32767)
     let fy = Int(clamp(ry / H, 0, 1) * 32767)
+    lastSentX = fx; lastSentY = fy
     send("P \(fx) \(fy)")
 }
 
@@ -525,5 +557,5 @@ let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true)
 }
 pointerWatchdog.tolerance = 0.25
 
-print("Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms. Push the cursor off that edge, or press Ctrl+Opt+Cmd+L. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc")
+print("Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative"). Push the cursor off that edge, or press Ctrl+Opt+Cmd+L. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc")
 CFRunLoopRun()

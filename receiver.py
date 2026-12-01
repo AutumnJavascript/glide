@@ -7,11 +7,11 @@ clipboard in sync both ways. Works on Wayland (labwc) and X11.
 Wire protocol (one text line per message, TCP):
   receiver -> sender   CHALLENGE <nonce>
   sender   -> receiver AUTH <hex hmac-sha256(token, nonce)>
-  receiver -> sender   OK
+  receiver -> sender   OK abs | OK rel   (capability of the absolute pointer)
   sender   -> receiver M <dx> <dy>       relative motion
+                       P <x> <y>         absolute position, 0..32767 per axis
                        K <evdev> <0|1>   key / mouse button
                        S <h> <v>         scroll
-                       P <x> <y>         absolute position, 0..32767 per axis
                        R                 release every held key
   both ways            C <base64 utf8>   clipboard text
 
@@ -175,9 +175,15 @@ class Output:
         if self.dry or self.absdev:
             x = max(0, min(ABS_MAX, x))
             y = max(0, min(ABS_MAX, y))
-            self._emit("abs", EV_ABS, ABS_X, x)
-            self._emit("abs", EV_ABS, ABS_Y, y)
-            self._sync("abs")
+            if self.dry:
+                print(f"emit abs type={EV_ABS} x={x} y={y}; sync")
+                return
+            # One write for the whole report, same as relative motion.
+            self.absdev.write(
+                self.absdev.pack(EV_ABS, ABS_X, x)
+                + self.absdev.pack(EV_ABS, ABS_Y, y)
+                + self.absdev.pack(EV_SYN, 0, 0)
+            )
 
     def release_all(self):
         for code in list(self.pressed):
@@ -294,7 +300,7 @@ def handle_client(conn, out, clip, token):
     if not hmac.compare_digest(reply.encode(), expected.encode()):
         print("authentication failed, dropping")
         return
-    send_line("OK")
+    send_line("OK " + ("abs" if out.absdev else "rel"))
     conn.settimeout(None)
     print("authenticated")
 
