@@ -1,25 +1,107 @@
 #!/usr/bin/env python3
-"""Linux receiver, v2 (stdlib only; clipboard needs wl-clipboard).
+"""Linux receiver: replays the Mac's pointer and keyboard through /dev/uinput and
+keeps the clipboard in sync both ways. Works on Wayland (labwc) and X11.
+Stdlib only; clipboard sync additionally needs wl-clipboard.
 
-Replays mouse/keyboard events from the Mac through /dev/uinput and keeps the
-clipboard in sync both ways. Works on Wayland (labwc) and X11.
+Run:   python3 receiver.py                     # device pairing (recommended)
+       python3 receiver.py --token secret      # legacy shared token
+Test:  python3 receiver.py --dry-run           # prints events, touches nothing
 
-Wire protocol (one text line per message, TCP):
-  receiver -> sender   CHALLENGE <nonce>
-  sender   -> receiver AUTH <hex hmac-sha256(token, nonce)>
-  receiver -> sender   OK abs | OK rel   (capability of the absolute pointer)
-  sender   -> receiver M <dx> <dy>       relative motion
-                       P <x> <y>         absolute position, 0..32767 per axis
-                       K <evdev> <0|1>   key / mouse button
-                       S <h> <v>         scroll
-                       R                 release every held key
-  both ways            C <base64 utf8>   clipboard text
+===========================================================================
+SETUP CONTRACT
+===========================================================================
+This file is the source of truth for how the service and the desktop menu are
+supposed to be wired up. Follow it exactly; do not invent flags.
 
-Run:   python3 receiver.py --token secret
-Test:  python3 receiver.py --token secret --dry-run
+1. Permissions (once)
+----------------------
+/dev/uinput must be writable by the user running the receiver. udev rule:
+
+    echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' \
+      | sudo tee /etc/udev/rules.d/60-glide-uinput.rules
+    echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+    sudo udevadm control --reload-rules && sudo udevadm trigger
+    sudo usermod -aG input "$USER"        # then log out and back in
+
+Never run it as root: the created virtual devices would belong to root, and
+the clipboard tools need the user's Wayland session.
+
+2. systemd -- user service, not system
+--------------------------------------
+Clipboard sync needs WAYLAND_DISPLAY/XDG_RUNTIME_DIR from the graphical
+session, which a system service does not have. Use a *user* unit so it starts
+with the session:
+
+    # ~/.config/systemd/user/glide.service
+    [Unit]
+    Description=Glide receiver (Mac pointer/keyboard bridge)
+    After=graphical-session.target
+    PartOf=graphical-session.target
+
+    [Service]
+    Type=simple
+    ExecStart=/usr/bin/python3 %h/glide/receiver.py --port 24800
+    ExecReload=/bin/kill -HUP $MAINPID
+    Restart=on-failure
+    RestartSec=2
+
+    [Install]
+    WantedBy=graphical-session.target
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now glide
+
+Logs:  journalctl --user -u glide -f
+
+If clipboard sync is not wanted, a system unit works too, but then pass
+--no-clipboard, and it must still run as a normal user with the input group.
+
+3. Pairing state the menu may read
+----------------------------------
+* ~/.config/glide/pairing-code   JSON {"code": "482913", "expires": <epoch>}
+  Written when a code is generated, deleted when it is used. Show the code
+  only while time.time() < expires; otherwise show "no active code".
+* ~/.config/glide/paired.json    {"devices": {"<name>": "<hex key>"}}
+  The paired machines. Never log or display the key values.
+
+Menu actions map to these commands (all as the desktop user):
+
+  status           systemctl --user is-active glide
+  pairing code     read ~/.config/glide/pairing-code (see expiry)
+  new code         systemctl --user reload glide      # sends SIGHUP
+  forget one       systemctl --user stop glide
+                   python3 receiver.py --forget "<name>"
+                   systemctl --user start glide
+  forget all       systemctl --user stop glide
+                   python3 receiver.py --reset-pairing
+                   systemctl --user start glide
+  live log         journalctl --user -u glide -f
+
+Closing the TCP connection (Mac "Disconnect") is enough to release control:
+the receiver releases every held key on disconnect.
+
+===========================================================================
+WIRE PROTOCOL (one text line per message on the TCP stream)
+===========================================================================
+  receiver -> sender   CHALLENGE <nonce>              legacy token mode
+                       CHALLENGE <nonce> pair|key     device pairing mode
+  sender   -> receiver AUTH <hex hmac-sha256(secret, nonce)>
+  receiver -> sender   PAIRED                         (pairing: key follows)
+  sender   -> receiver KEY <hex device key> <name>
+  receiver -> sender   OK abs|rel [udp=<port> <token hex>]
+  sender   -> receiver M <dx> <dy>      relative motion (legacy)
+                       P <seq> <x> <y>  absolute position, 0..32767 per axis
+                       K <evdev> <0|1>  key / mouse button
+                       S <h> <v>        scroll
+                       R               release every held key
+  both ways            C <base64 utf8>  clipboard text
+
+Motion may also arrive as UDP datagrams, "<8s token><u32 seq><i32 x><i32 y>"
+big-endian, carrying the same absolute position and sequence as P.
 """
 import argparse
 import base64
+import signal
 import fcntl
 import hashlib
 import hmac
@@ -333,6 +415,21 @@ def watch_clipboard(clip, send_line, stop):
         poll_clipboard(clip, send_line, stop)
 
 
+def install_signals(pairing, minutes):
+    """SIGHUP -> fresh pairing code, so `systemctl --user reload glide` is the
+    desktop menu's "new pairing code" action."""
+
+    def on_hup(_signum, _frame):
+        print("paired: " + (", ".join(sorted(pairing.devices)) or "none"), flush=True)
+        code = pairing.new_code(minutes)
+        print("PAIRING CODE: %s   (valid %d min)" % (code, minutes), flush=True)
+
+    try:
+        signal.signal(signal.SIGHUP, on_hup)
+    except (ValueError, OSError):
+        pass
+
+
 def hmac_hex(secret, nonce):
     return hmac.new(secret.encode(), nonce.encode(), hashlib.sha256).hexdigest()
 
@@ -369,10 +466,32 @@ class Pairing:
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.path)
 
+    @property
+    def code_path(self):
+        return os.path.expanduser("~/.config/glide/pairing-code")
+
     def new_code(self, minutes=10):
         self.code = "%06d" % secrets.randbelow(1_000_000)
         self.expires = time.time() + minutes * 60
+        # Published for the desktop menu; it shows the code while it is fresh.
+        try:
+            d = os.path.dirname(self.code_path)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            tmp = self.code_path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(json.dumps({"code": self.code, "expires": int(self.expires)}))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.code_path)
+        except OSError:
+            pass
         return self.code
+
+    def clear_code(self):
+        self.code = None
+        try:
+            os.unlink(self.code_path)
+        except OSError:
+            pass
 
     def code_valid(self):
         return bool(self.code) and time.time() < self.expires
@@ -388,7 +507,7 @@ class Pairing:
     def add(self, name, key):
         self.devices[name] = key
         self.save()
-        self.code = None          # one-time
+        self.clear_code()         # one-time
 
 
 def handle_client(conn, out, clip, token, pairing):
@@ -533,7 +652,9 @@ def main():
             print()
             print("  PAIRING CODE: %s   (valid %d min, enter it on the Mac)"
                   % (pairing.code, args.pair_minutes))
+            print("  also written to ~/.config/glide/pairing-code")
             print()
+        install_signals(pairing, args.pair_minutes)
 
     out = Output(dry=args.dry_run, use_abs=not args.no_abs)
     clip = Clipboard(not args.no_clipboard)
