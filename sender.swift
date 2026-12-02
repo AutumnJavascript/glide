@@ -70,6 +70,9 @@ func loadConfig() -> [String: Any] {
     return o
 }
 
+/// False once the link is closed, either by the menu or by the peer hanging up.
+var linkOpen = true
+
 /// Device keys are stored per host, so switching machines does not leave a key
 /// from the wrong one in place.
 func storedKeys() -> [String: String] {
@@ -379,6 +382,7 @@ let sendMaxPending = 256
 func drainSends() { sendQueue.sync {} }
 
 func send(_ s: String) {
+    guard linkOpen else { return }
     let line = s + "\n"
     sendLock.lock()
     if s.hasPrefix("M "), sendPending > sendMaxPending {
@@ -394,9 +398,9 @@ func send(_ s: String) {
         let n = bytes.withUnsafeBytes { write(sock, $0.baseAddress, bytes.count) }
         sendLock.lock(); sendPending -= 1; sendLock.unlock()
         if n < 0 {
-            print("connection lost")
-            restorePointer()
-            exit(1)
+            // The peer went away. Do not kill the app: hand the pointer back and
+            // leave a Reconnect item in the menu.
+            DispatchQueue.main.async { linkLost() }
         }
     }
 }
@@ -590,9 +594,30 @@ func handleIncoming(_ line: String) {
 
 DispatchQueue.global().async {
     while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
-    print("receiver closed the connection")
-    restorePointer()   // never leave the Mac cursor frozen/disassociated
-    exit(1)
+    DispatchQueue.main.async { linkLost() }
+}
+
+/// The peer closed the connection (or we did). Hand the pointer back and keep
+/// running, so reconnecting does not mean relaunching.
+func linkLost() {
+    guard linkOpen else { return }
+    linkOpen = false          // first, so leaveRemote's sends are dropped
+    if remote { leaveRemote(to: nil) }
+    restorePointer()
+    logLine("link closed")
+    menuBar?.refresh()
+}
+
+func disconnectLink() {
+    guard linkOpen else { return }
+    if remote { leaveRemote(to: nil) }
+    send("R")
+    drainSends()
+    linkOpen = false
+    shutdown(sock, SHUT_RDWR)   // unblocks the reader thread
+    restorePointer()
+    logLine("disconnected from the Linux machine")
+    menuBar?.refresh()
 }
 
 // Always scheduled, because the menu can turn sync on later. When it is off the
@@ -936,9 +961,15 @@ var discovered: [(String, String, String)] = []
 var discoveryRunning = false
 let discoverLock = NSLock()
 
-func refreshDevices() {
+var lastScan = Date.distantPast
+
+/// Scans the tailnet. On completion `onDone` runs on the main thread so an open
+/// menu can be repopulated in place.
+func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
     guard !discoveryRunning, let tool = tailscalePath() else { return }
+    guard force || Date().timeIntervalSince(lastScan) > 3 else { onDone?(); return }
     discoveryRunning = true
+    lastScan = Date()
     let port = Int(args[2]) ?? 24800
     DispatchQueue.global(qos: .utility).async {
         let peers = tailnetPeers(tool)
@@ -964,6 +995,7 @@ func refreshDevices() {
         DispatchQueue.main.async {
             discovered = found.sorted { $0.0.lowercased() < $1.0.lowercased() }
             discoveryRunning = false
+            onDone?()
         }
     }
 }
@@ -984,6 +1016,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private var speedLabel: NSMenuItem?
     private var sliderContainer: NSView?
     private var speedSlider: NSSlider?
+    /// The "Linux machine" submenu, kept so a scan that finishes while the menu
+    /// is open can repopulate it in place.
+    private var devicesMenu: NSMenu?
 
     override init() {
         super.init()
@@ -996,50 +1031,33 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     func refresh() {
         guard let button = item.button else { return }
-        let image = NSImage(systemSymbolName: remote ? "cursorarrow.motionlines" : "cursorarrow",
-                            accessibilityDescription: "Glide")
+        let symbol = !linkOpen ? "wifi.slash"
+                   : remote ? "cursorarrow.motionlines" : "cursorarrow"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Glide")
         image?.isTemplate = true
         button.image = image
         button.contentTintColor = needsPermission ? .systemOrange
                                : remote ? .controlAccentColor : nil
         button.toolTip = needsPermission
             ? "Glide needs Input Monitoring and Accessibility permission — click to fix"
+            : !linkOpen
+            ? "Glide — disconnected from the Linux machine"
             : remote
             ? "Glide — Linux has the pointer (⌃⌥⌘L takes it back)"
             : "Glide — this Mac has the pointer (⌃⌥⌘L sends it to Linux)"
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-
-        // First run (or after a rebuild changed the signature): the only useful
-        // things to offer are the two permission panes and a way out.
-        if needsPermission {
-            let warn = NSMenuItem(title: "Allow Glide in Privacy & Security",
-                                  action: nil, keyEquivalent: "")
-            warn.isEnabled = false
-            menu.addItem(warn)
-            menu.addItem(.separator())
-            add(to: menu, "Open Input Monitoring settings…", #selector(openInputMonitoring))
-            add(to: menu, "Open Accessibility settings…", #selector(openAccessibility))
-            menu.addItem(.separator())
-            add(to: menu, "Restart Glide", #selector(restart))
-            add(to: menu, "Quit Glide", #selector(quit))
-            return
+    /// Devices are scanned when the menu opens, not on a background timer.
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        refreshDevices { [weak self] in
+            guard let self, let devices = self.devicesMenu else { return }
+            self.fillDevices(devices)
         }
+    }
 
-        let status = NSMenuItem(title: remote ? "Controlling Linux" : "Controlling this Mac",
-                                action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        menu.addItem(.separator())
-
-        add(to: menu, remote ? "Take pointer back to Mac" : "Send pointer to Linux",
-            #selector(toggleControl))
-
-        let devicesItem = NSMenuItem(title: "Linux machine", action: nil, keyEquivalent: "")
-        let devicesMenu = NSMenu()
-        devicesMenu.autoenablesItems = false
+    private func fillDevices(_ devicesMenu: NSMenu) {
+        devicesMenu.removeAllItems()
         if discovered.isEmpty {
             let row = NSMenuItem(title: discoveryRunning ? "Scanning…" : "None found",
                                  action: nil, keyEquivalent: "")
@@ -1068,6 +1086,47 @@ final class MenuBar: NSObject, NSMenuDelegate {
         devicesMenu.addItem(.separator())
         add(to: devicesMenu, "Rescan", #selector(rescanDevices))
         add(to: devicesMenu, "Connect to host…", #selector(askForHost))
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        // First run (or after a rebuild changed the signature): the only useful
+        // things to offer are the two permission panes and a way out.
+        if needsPermission {
+            let warn = NSMenuItem(title: "Allow Glide in Privacy & Security",
+                                  action: nil, keyEquivalent: "")
+            warn.isEnabled = false
+            menu.addItem(warn)
+            menu.addItem(.separator())
+            add(to: menu, "Open Input Monitoring settings…", #selector(openInputMonitoring))
+            add(to: menu, "Open Accessibility settings…", #selector(openAccessibility))
+            menu.addItem(.separator())
+            add(to: menu, "Restart Glide", #selector(restart))
+            add(to: menu, "Quit Glide", #selector(quit))
+            return
+        }
+
+        let status = NSMenuItem(title: remote ? "Controlling Linux"
+                                        : (linkOpen ? "Controlling this Mac" : "Disconnected"),
+                                action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        menu.addItem(.separator())
+
+        if linkOpen {
+            add(to: menu, remote ? "Take pointer back to Mac" : "Send pointer to Linux",
+                #selector(toggleControl))
+            add(to: menu, "Disconnect", #selector(doDisconnect))
+        } else {
+            add(to: menu, "Reconnect", #selector(doReconnect))
+        }
+
+        let devicesItem = NSMenuItem(title: "Linux machine", action: nil, keyEquivalent: "")
+        let devicesMenu = NSMenu()
+        devicesMenu.autoenablesItems = false
+        self.devicesMenu = devicesMenu
+        fillDevices(devicesMenu)
         devicesItem.submenu = devicesMenu
         menu.addItem(devicesItem)
 
@@ -1134,8 +1193,22 @@ final class MenuBar: NSObject, NSMenuDelegate {
         refresh()
     }
 
+    @objc private func doDisconnect() {
+        disconnectLink()
+        refresh()
+    }
+
+    /// Reconnecting is a relaunch: it is the only clean way to rebuild the
+    /// socket and handshake state, and it keeps the menu bar item in place.
+    @objc private func doReconnect() {
+        restart()
+    }
+
     @objc private func rescanDevices() {
-        refreshDevices()
+        refreshDevices(force: true) { [weak self] in
+            guard let self, let devices = self.devicesMenu else { return }
+            self.fillDevices(devices)
+        }
         refresh()
     }
 
@@ -1362,7 +1435,6 @@ let trusted = AXIsProcessTrustedWithOptions(
     [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
 
 menuBar = MenuBar()
-refreshDevices()
 menuBar?.needsPermission = !(trusted && installTap())
 
 if menuBar?.needsPermission == true {
@@ -1392,12 +1464,6 @@ let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true)
     keepCursorHidden()
 }
 pointerWatchdog.tolerance = 0.05
-
-// Refresh the device list in the background so opening the menu never blocks.
-let discoverTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-    refreshDevices()
-}
-discoverTimer.tolerance = 20
 
 // Terminate cleanly on SIGTERM/SIGINT (pkill during an install, Ctrl-C from a
 // terminal, Activity Monitor). Without this the process dies while the cursor is
