@@ -115,7 +115,11 @@ let launchedFromFinder = CommandLine.arguments.count < 4
 func askForPairingCode() -> String? {
     let alert = NSAlert()
     alert.messageText = "Pair with the Linux machine"
-    alert.informativeText = "Type the 6-digit PAIRING CODE that receiver.py printed on the Linux machine."
+    alert.informativeText = "Type the 6-digit PAIRING CODE from the Linux machine.\n\n"
+        + "It is printed at receiver startup and expires after 10 minutes. If you are not sure "
+        + "which one is current, restart the receiver and read the new one:\n\n"
+        + "systemctl --user restart glide\n"
+        + "journalctl --user -u glide -n 20 | grep PAIRING"
     alert.addButton(withTitle: "Pair")
     alert.addButton(withTitle: "Cancel")
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
@@ -506,6 +510,37 @@ func readLine(_ fp: UnsafeMutablePointer<FILE>) -> String? {
     return String(cString: lineBuf).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+enum ConnectResult {
+    case ok
+    case badCode
+    case failed(String)
+}
+
+/// Dialogs only make sense for the bundled app; a terminal run already prints.
+let inAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+
+func warnUser(_ title: String, _ body: String) {
+    logLine("\(title): \(body)")
+    guard inAppBundle else { return }
+    let a = NSAlert()
+    a.messageText = title
+    a.informativeText = body
+    a.addButton(withTitle: "OK")
+    app.activate(ignoringOtherApps: true)
+    a.runModal()
+}
+
+func askToRetry(_ title: String, _ body: String) -> Bool {
+    guard inAppBundle else { return false }
+    let a = NSAlert()
+    a.messageText = title
+    a.informativeText = body
+    a.addButton(withTitle: "Try Again")
+    a.addButton(withTitle: "Cancel")
+    app.activate(ignoringOtherApps: true)
+    return a.runModal() == .alertFirstButtonReturn
+}
+
 func randomHex(_ bytes: Int) -> String {
     var out = ""
     for _ in 0..<bytes { out += String(format: "%02x", UInt8.random(in: 0...255)) }
@@ -514,22 +549,20 @@ func randomHex(_ bytes: Int) -> String {
 
 /// Connects and authenticates. Returns false instead of exiting, so a failed or
 /// declined connection just leaves Glide running disconnected for the menu.
-func establish(promptForCode: Bool) -> Bool {
+func establish(promptForCode: Bool) -> ConnectResult {
     guard let fd = connectTCP(host: args[1], port: args[2]) else {
-        logLine("cannot reach \(args[1]):\(args[2])")
-        return false
+        return .failed("cannot reach \(args[1]):\(args[2])")
     }
     sock = fd
     guard let fp = fdopen(fd, "r") else {
         close(fd); sock = -1
-        logLine("fdopen failed")
-        return false
+        return .failed("socket error")
     }
-    func abort(_ why: String) -> Bool {
+    func abort(_ why: String) -> ConnectResult {
         logLine(why)
         fclose(fp)
         sock = -1
-        return false
+        return .failed(why)
     }
     guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
         return abort("\(args[1]) did not answer with a Glide handshake")
@@ -567,7 +600,10 @@ func establish(promptForCode: Bool) -> Bool {
         guard sendSync("AUTH " + authResponse(code)) else { return abort("send failed") }
         let paired = readLine(fp) ?? ""
         guard paired == "PAIRED" else {
-            return abort("pairing code rejected (codes are one-time and expire)")
+            logLine("pairing code rejected")
+            fclose(fp)
+            sock = -1
+            return .badCode
         }
         cfgKey = randomHex(32)
         guard sendSync("KEY \(cfgKey) \(deviceName)") else { return abort("send failed") }
@@ -614,21 +650,45 @@ func establish(promptForCode: Bool) -> Bool {
             if generation == linkGeneration { linkLost() }
         }
     }
-    return true
+    return .ok
 }
 
 /// Tears the current link down and dials again without relaunching, so the menu
 /// bar icon never blinks out.
 func reconnectNow(prompt: Bool = true) {
-    linkOpen = false
-    if sock >= 0 { shutdown(sock, SHUT_RDWR); sock = -1 }
-    if udpSock >= 0 { close(udpSock); udpSock = -1 }
-    seqP = false
-    lastSentX = Int.min; lastSentY = Int.min
-    absMotion = wantAbsMotion
-    useUDP = wantUseUDP
-    _ = establish(promptForCode: prompt)
-    menuBar?.refresh()
+    var attempts = 0
+    while true {
+        linkOpen = false
+        if sock >= 0 { shutdown(sock, SHUT_RDWR); sock = -1 }
+        if udpSock >= 0 { close(udpSock); udpSock = -1 }
+        seqP = false
+        lastSentX = Int.min; lastSentY = Int.min
+        absMotion = wantAbsMotion
+        useUDP = wantUseUDP
+
+        switch establish(promptForCode: prompt) {
+        case .ok:
+            menuBar?.refresh()
+            return
+        case .badCode:
+            attempts += 1
+            guard prompt, attempts < 4,
+                  askToRetry("Pairing code rejected",
+                             "The Linux machine did not accept that code.\n\n"
+                           + "Codes are one-time and expire after 10 minutes. Restart the receiver "
+                           + "for a fresh one, then read it with:\n\n"
+                           + "journalctl --user -u glide -n 20 | grep PAIRING")
+            else {
+                if prompt { warnUser("Not connected", "Pairing was not completed.") }
+                menuBar?.refresh()
+                return
+            }
+        case .failed(let why):
+            if prompt { warnUser("Could not connect", why) }
+            menuBar?.refresh()
+            return
+        }
+    }
 }
 
 // Launch connects only when it can do so without asking. A receiver that wants a
