@@ -23,6 +23,7 @@ import base64
 import fcntl
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import shutil
@@ -52,6 +53,7 @@ UI_DEV_DESTROY = 0x5502
 
 class UInputDevice:
     def __init__(self, name, keys=(), rels=(), abss=()):
+        self.lock = threading.Lock()  # key/TCP thread and UDP motion thread share the fd
         try:
             self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
         except PermissionError:
@@ -89,13 +91,14 @@ class UInputDevice:
         # /dev/uinput is opened non-blocking. If the kernel queue is momentarily
         # full os.write raises EAGAIN and the event is silently lost, which the
         # user sees as a cursor stutter. Retry a little instead of dropping it.
-        for _ in range(50):
-            try:
-                os.write(self.fd, data)
-                return
-            except BlockingIOError:
-                time.sleep(0.0002)
-        os.write(self.fd, data)  # last attempt: let a real error surface
+        with self.lock:
+            for _ in range(50):
+                try:
+                    os.write(self.fd, data)
+                    return
+                except BlockingIOError:
+                    time.sleep(0.0002)
+            os.write(self.fd, data)  # last attempt: let a real error surface
 
     def emit(self, etype, code, value):
         self.write(self.pack(etype, code, value))
@@ -220,7 +223,50 @@ class Clipboard:
             pass
 
 
-def handle_line(out, clip, line):
+class MotionState:
+    """Drops out-of-order motion.
+
+    TCP and UDP carry the same 32-bit sequence number, so a packet that arrives
+    late on either channel cannot drag the cursor backwards.
+    """
+
+    def __init__(self):
+        self.seq = None
+
+    def take(self, seq):
+        if self.seq is not None and ((seq - self.seq) & 0xFFFFFFFF) >= 0x80000000:
+            return False
+        self.seq = seq
+        return True
+
+
+UDP_FMT = ">8sIii"  # token, seq, x, y
+UDP_SIZE = struct.calcsize(UDP_FMT)
+
+
+def udp_motion_loop(udp, udp_token, peer_ip, out, motion, stop):
+    """Unreliable, idempotent absolute positioning.
+
+    A dropped or late datagram is simply superseded by the next one, so a relay
+    stall costs a frame instead of blocking the TCP stream behind it.
+    """
+    while not stop.is_set():
+        try:
+            data, addr = udp.recvfrom(64)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if addr[0] != peer_ip or len(data) != UDP_SIZE:
+            continue
+        tok, seq, x, y = struct.unpack(UDP_FMT, data)
+        if tok != udp_token:
+            continue
+        if motion.take(seq):
+            out.position(x, y)
+
+
+def handle_line(out, clip, line, motion=None):
     parts = line.split()
     if not parts:
         return
@@ -231,6 +277,9 @@ def handle_line(out, clip, line):
         out.key(int(parts[1]), int(parts[2]))
     elif cmd == "S" and len(parts) == 3:
         out.scroll(int(parts[1]), int(parts[2]))
+    elif cmd == "P" and len(parts) == 4:
+        if motion is None or motion.take(int(parts[1])):
+            out.position(int(parts[2]), int(parts[3]))
     elif cmd == "P" and len(parts) == 3:
         out.position(int(parts[1]), int(parts[2]))
     elif cmd == "R":
@@ -284,7 +333,65 @@ def watch_clipboard(clip, send_line, stop):
         poll_clipboard(clip, send_line, stop)
 
 
-def handle_client(conn, out, clip, token):
+def hmac_hex(secret, nonce):
+    return hmac.new(secret.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+
+
+class Pairing:
+    """Device pairing.
+
+    The first connection is authorised with a short one-time code printed here.
+    The client then hands over a long random device key, which is what every
+    later connection uses. The code dies as soon as it is used (or expires), so
+    it is not a reusable password.
+    """
+
+    def __init__(self):
+        self.path = os.path.expanduser("~/.config/glide/paired.json")
+        self.devices = {}
+        self.code = None
+        self.expires = 0.0
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                self.devices = json.load(f).get("devices", {}) or {}
+        except (OSError, ValueError):
+            self.devices = {}
+
+    def save(self):
+        d = os.path.dirname(self.path)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"devices": self.devices}, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+    def new_code(self, minutes=10):
+        self.code = "%06d" % secrets.randbelow(1_000_000)
+        self.expires = time.time() + minutes * 60
+        return self.code
+
+    def code_valid(self):
+        return bool(self.code) and time.time() < self.expires
+
+    def verify(self, nonce, response):
+        if self.code_valid() and hmac.compare_digest(response, hmac_hex(self.code, nonce)):
+            return "pair"
+        for key in self.devices.values():
+            if hmac.compare_digest(response, hmac_hex(key, nonce)):
+                return "key"
+        return None
+
+    def add(self, name, key):
+        self.devices[name] = key
+        self.save()
+        self.code = None          # one-time
+
+
+def handle_client(conn, out, clip, token, pairing):
     conn.settimeout(10)
     lock = threading.Lock()
 
@@ -293,18 +400,59 @@ def handle_client(conn, out, clip, token):
             conn.sendall((s + "\n").encode())
 
     nonce = secrets.token_hex(16)
-    send_line("CHALLENGE " + nonce)
     f = conn.makefile("r", encoding="utf-8", errors="replace")
-    reply = f.readline().strip()
-    expected = "AUTH " + hmac.new(token.encode(), nonce.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(reply.encode(), expected.encode()):
-        print("authentication failed, dropping")
-        return
-    send_line("OK " + ("abs" if out.absdev else "rel"))
+
+    if token:
+        # Legacy shared token: unchanged behaviour for existing setups.
+        send_line("CHALLENGE " + nonce)
+        reply = f.readline().strip()
+        expected = "AUTH " + hmac_hex(token, nonce)
+        if not hmac.compare_digest(reply.encode(), expected.encode()):
+            print("authentication failed, dropping")
+            return
+        how = "token"
+    else:
+        mode = "key" if pairing.devices and not pairing.code_valid() else "pair"
+        send_line("CHALLENGE %s %s" % (nonce, mode))
+        reply = f.readline().strip()
+        parts = reply.split()
+        how = pairing.verify(nonce, parts[1]) if len(parts) == 2 and parts[0] == "AUTH" else None
+        if how is None:
+            print("authentication failed, dropping")
+            return
+        if how == "pair":
+            # Acknowledge before reading KEY: the client waits for PAIRED before
+            # it sends its key, so reading first would deadlock both sides.
+            send_line("PAIRED")
+            kp = f.readline().strip().split(None, 2)
+            if len(kp) != 3 or kp[0] != "KEY" or len(kp[1]) < 32:
+                print("pairing failed: bad key message")
+                return
+            pairing.add(kp[2][:64], kp[1])
+            print("paired new device: %s" % kp[2][:64])
+    # UDP motion channel. Mouse movement is latency-sensitive and loss-tolerant:
+    # each packet carries an absolute, sequenced position, so sending it
+    # unreliably means a relay stall costs a frame instead of blocking the TCP
+    # stream behind it. Keys, buttons, scroll and clipboard stay on TCP.
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+    udp.bind(("", 0))
+    udp.settimeout(0.25)
+    udp_port = udp.getsockname()[1]
+    udp_token = secrets.token_bytes(8)
+    motion = MotionState()
+    peer_ip = conn.getpeername()[0]
+
+    send_line("OK " + ("abs" if out.absdev else "rel")
+              + " udp=%d %s" % (udp_port, udp_token.hex()))
     conn.settimeout(None)
-    print("authenticated")
+    print("authenticated (motion over udp %d)" % udp_port)
 
     stop = threading.Event()
+    threading.Thread(target=udp_motion_loop,
+                     args=(udp, udp_token, peer_ip, out, motion, stop),
+                     daemon=True).start()
+
     if clip.enabled:
         clip.last = clip.get()  # don't push whatever was already copied
         threading.Thread(target=watch_clipboard, args=(clip, send_line, stop),
@@ -312,28 +460,29 @@ def handle_client(conn, out, clip, token):
     try:
         for line in f:
             try:
-                handle_line(out, clip, line)
+                handle_line(out, clip, line, motion)
             except (ValueError, IndexError):
                 pass
     except OSError:
         pass
     finally:
         stop.set()
+        udp.close()
         out.release_all()  # never leave a key stuck down
 
 
-def serve(out, clip, host, port, token):
+def serve(out, clip, host, port, token, pairing):
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port))
-    srv.listen(1)
+    srv.listen(8)  # leave room for discovery probes; still one client at a time
     print(f"listening on {host}:{port} (clipboard sync: {'on' if clip.enabled else 'off'})")
     while True:
         conn, addr = srv.accept()
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         print("connection from", addr[0])
         try:
-            handle_client(conn, out, clip, token)
+            handle_client(conn, out, clip, token, pairing)
         except OSError:
             pass
         finally:
@@ -345,15 +494,40 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=24800)
-    ap.add_argument("--token", required=True)
+    ap.add_argument("--token", help="legacy shared token; omit to use device pairing")
+    ap.add_argument("--reset-pairing", action="store_true",
+                    help="forget every paired device, then exit")
+    ap.add_argument("--pair-new", action="store_true",
+                    help="show a fresh pairing code even if devices are already paired")
+    ap.add_argument("--pair-minutes", type=int, default=10)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-abs", action="store_true", help="skip the absolute pointer device")
     ap.add_argument("--no-clipboard", action="store_true")
     args = ap.parse_args()
+
+    pairing = Pairing()
+    if args.reset_pairing:
+        pairing.devices = {}
+        pairing.save()
+        print("paired devices forgotten")
+        return
+    if args.token:
+        print("auth: legacy shared token")
+    else:
+        if args.pair_new or not pairing.devices:
+            pairing.new_code(args.pair_minutes)
+        if pairing.devices:
+            print("paired: " + ", ".join(sorted(pairing.devices)))
+        if pairing.code_valid():
+            print()
+            print("  PAIRING CODE: %s   (valid %d min, enter it on the Mac)"
+                  % (pairing.code, args.pair_minutes))
+            print()
+
     out = Output(dry=args.dry_run, use_abs=not args.no_abs)
     clip = Clipboard(not args.no_clipboard)
     try:
-        serve(out, clip, args.host, args.port, args.token)
+        serve(out, clip, args.host, args.port, args.token, pairing)
     except KeyboardInterrupt:
         pass
     finally:

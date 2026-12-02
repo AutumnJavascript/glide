@@ -18,6 +18,9 @@
 //              the raw device counts go across 1:1; the Linux side applies its
 //              own acceleration on top of that. Raise if sluggish, lower if fast.
 //              Tunable live with Ctrl+Opt+Cmd+= / Ctrl+Opt+Cmd+-.
+//   --udp      send motion as UDP datagrams instead of through the TCP stream.
+//              Implies absolute motion. Best on lossy or relayed links: a late
+//              packet costs a frame instead of stalling everything behind it.
 //   --batch    ms of motion to accumulate before sending (default 8)
 //   --park     Linux coords the cursor is parked at on hand-back, e.g. 1400,880
 //   --abs-motion  drive the cursor by absolute position instead of relative
@@ -60,11 +63,21 @@ func loadConfig() -> [String: Any] {
     return o
 }
 
-func saveConfig(host: String, port: String, token: String) {
+/// Device keys are stored per host, so switching machines does not leave a key
+/// from the wrong one in place.
+func storedKeys() -> [String: String] {
+    (loadConfig()["keys"] as? [String: String]) ?? [:]
+}
+
+func saveConfig(host: String, port: String, token: String, options: [String],
+                key: String? = nil) {
     let dir = (configPath as NSString).deletingLastPathComponent
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
                                              attributes: [.posixPermissions: 0o700])
-    let obj: [String: Any] = ["host": host, "port": port, "token": token]
+    var keys = storedKeys()
+    if let k = key, !k.isEmpty { keys[host] = k }
+    let obj: [String: Any] = ["host": host, "port": port, "token": token,
+                              "options": options, "keys": keys]
     guard let d = try? JSONSerialization.data(withJSONObject: obj,
                                               options: [.prettyPrinted, .sortedKeys]) else { return }
     try? d.write(to: URL(fileURLWithPath: configPath), options: [.atomic])
@@ -74,6 +87,22 @@ func saveConfig(host: String, port: String, token: String) {
 // Launching from Finder passes no arguments, so fall back to the config that
 // the first terminal run writes.
 let launchedFromFinder = CommandLine.arguments.count < 4
+
+/// Asks for the one-time pairing code shown by receiver.py.
+func askForPairingCode() -> String? {
+    let alert = NSAlert()
+    alert.messageText = "Pair with the Linux machine"
+    alert.informativeText = "Type the 6-digit PAIRING CODE that receiver.py printed on the Linux machine."
+    alert.addButton(withTitle: "Pair")
+    alert.addButton(withTitle: "Cancel")
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+    field.placeholderString = "123456"
+    alert.accessoryView = field
+    app.activate(ignoringOtherApps: true)
+    alert.window.initialFirstResponder = field
+    guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+    return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+}
 
 /// Fatal setup error: always on stderr, plus a dialog when there is no terminal
 /// to print to (a double-clicked app would otherwise fail completely silently).
@@ -139,7 +168,8 @@ var args = CommandLine.arguments
 if args.count < 4 {
     let c = loadConfig()
     if let h = stringField(c["host"]), let p = stringField(c["port"]), let t = stringField(c["token"]) {
-        args = [args[0], h, p, t]
+        // Remembered flags, so a double-click can use --udp etc. too.
+        args = [args[0], h, p, t] + ((c["options"] as? [String]) ?? [])
     } else {
         // Nothing to connect with: ask, whether this was a double-click or a
         // bare `./sender`. Cancelling just exits.
@@ -151,9 +181,17 @@ if args.count < 4 {
 // overwrite an existing config from a command-line run unless --save is given:
 // a quick `./sender 127.0.0.1 24892 t` test would otherwise repoint the
 // installed app at localhost. The first run (or the config prompt) still saves.
+// Flags after host/port/token are remembered too, so `--udp --save` sticks for
+// the menu bar app. --save itself is not stored.
 if args.contains("--save") || loadConfig()["host"] == nil {
-    saveConfig(host: args[1], port: args[2], token: args[3])
+    let extra = Array(args.dropFirst(4)).filter { $0 != "--save" }
+    saveConfig(host: args[1], port: args[2], token: args[3], options: extra)
 }
+/// Flags worth remembering. --code is a one-time secret and --save is a verb.
+func persistedOptions() -> [String] {
+    Array(args.dropFirst(4)).filter { $0 != "--save" && $0 != "--code" }
+}
+
 func opt(_ name: String, _ def: String) -> String {
     if let i = args.firstIndex(of: name), i + 1 < args.count { return args[i + 1] }
     return def
@@ -180,6 +218,9 @@ let batchMs = max(1.0, Double(opt("--batch", "8")) ?? 8)
 // acceleration never enters the picture. Position (and therefore edge crossing)
 // is then exact at any speed. Requires the receiver's absolute pointer device.
 var absMotion = args.contains("--abs-motion")
+// Send motion over UDP instead of the TCP stream. Implies absolute mode.
+var useUDP = args.contains("--udp")
+if useUDP { absMotion = true }
 // Hide the Mac cursor while Linux has the pointer (default on).
 var hideCursor = !args.contains("--no-hide-cursor")
 // Where the Linux cursor is parked when control returns to the Mac, in Linux pixels.
@@ -215,6 +256,20 @@ func connectTo(host: String, port: String) -> Int32 {
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
     return fd
+}
+
+// `--scan` lists tailnet machines that speak Glide, then exits.
+if args.contains("--scan") {
+    if let tool = tailscalePath() {
+        for (name, host, online) in tailnetPeers(tool) where online {
+            let mode = host == args[1] ? "current"
+                     : probeGlide(host: host, port: Int(args[2]) ?? 24800, timeout: 0.8)
+            print("\(name)\t\(host)\t\(mode ?? "unreachable")")
+        }
+    } else {
+        print("tailscale CLI not found")
+    }
+    exit(0)
 }
 
 let sock = connectTo(host: args[1], port: args[2])
@@ -316,6 +371,73 @@ func sendSync(_ s: String) {
     if n < 0 { print("connection lost"); restorePointer(); exit(1) }
 }
 
+// MARK: - udp motion channel
+
+// Motion goes out as unreliable datagrams, each carrying an absolute position
+// and a sequence number. Over a relay with 400 ms stalls this beats TCP, where
+// one late packet holds up everything behind it. Keys, buttons, scroll and
+// clipboard stay on the authenticated TCP stream.
+var udpSock: Int32 = -1
+var udpToken = Data()
+var motionSeq: UInt32 = 0
+var lastTcpMotion = Date.distantPast
+// Older receivers ignore "P <seq> <x> <y>". Only use the sequenced form when
+// the receiver advertised the UDP channel, which implies the new protocol.
+var seqP = false
+
+func sendAbsLine(_ fx: Int, _ fy: Int, _ seq: UInt32) {
+    send(seqP ? "P \(seq) \(fx) \(fy)" : "P \(fx) \(fy)")
+}
+
+func nextSeq() -> UInt32 { motionSeq &+= 1; return motionSeq }
+
+func hexToData(_ s: String) -> Data? {
+    guard s.count % 2 == 0, !s.isEmpty else { return nil }
+    var out = Data(capacity: s.count / 2)
+    var i = s.startIndex
+    while i < s.endIndex {
+        let j = s.index(i, offsetBy: 2)
+        guard let b = UInt8(s[i..<j], radix: 16) else { return nil }
+        out.append(b)
+        i = j
+    }
+    return out
+}
+
+func connectUDP(host: String, port: Int) -> Int32 {
+    var hints = addrinfo()
+    hints.ai_socktype = SOCK_DGRAM
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, String(port), &hints, &res) == 0, let ai = res else { return -1 }
+    defer { freeaddrinfo(res) }
+    let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+    guard fd >= 0, connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 else { return -1 }
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+    return fd
+}
+
+/// Parses "OK abs udp=<port> <hex token>" from the handshake.
+func udpEndpoint(in okLine: String) -> (Int, Data)? {
+    let parts = okLine.split(separator: " ")
+    guard let i = parts.firstIndex(where: { $0.hasPrefix("udp=") }),
+          let port = Int(parts[i].dropFirst(4)),
+          i + 1 < parts.count,
+          let tok = hexToData(String(parts[i + 1])) else { return nil }
+    return (port, tok)
+}
+
+func sendMotionUDP(_ x: Int, _ y: Int, _ seq: UInt32) {    guard udpSock >= 0 else { return }
+    var pkt = Data(capacity: 20)
+    pkt.append(udpToken)
+    var a = seq.bigEndian
+    withUnsafeBytes(of: &a) { pkt.append(contentsOf: $0) }
+    var b = Int32(x).bigEndian
+    withUnsafeBytes(of: &b) { pkt.append(contentsOf: $0) }
+    var c = Int32(y).bigEndian
+    withUnsafeBytes(of: &c) { pkt.append(contentsOf: $0) }
+    pkt.withUnsafeBytes { _ = write(udpSock, $0.baseAddress, pkt.count) }
+}
+
 var lineBuf = [CChar](repeating: 0, count: 2_000_000)
 func readLine(_ fp: UnsafeMutablePointer<FILE>) -> String? {
     guard fgets(&lineBuf, Int32(lineBuf.count), fp) != nil else { return nil }
@@ -328,19 +450,82 @@ guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
     fatal("No challenge from the receiver",
           "That host answered, but not with the Glide v2 handshake. Is receiver.py v2 running there?")
 }
-let nonce = String(challenge.dropFirst("CHALLENGE ".count))
-let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
-                                          using: SymmetricKey(data: Data(args[3].utf8)))
-sendSync("AUTH " + mac.map { String(format: "%02x", $0) }.joined())
+// "CHALLENGE <nonce>" is the legacy shared-token form. The paired form adds a
+// mode: "CHALLENGE <nonce> pair" for the one-time code, "key" afterwards.
+let chParts = challenge.split(separator: " ")
+let nonce = String(chParts[1])
+let authMode = chParts.count > 2 ? String(chParts[2]) : "token"
+
+func authResponse(_ secret: String) -> String {
+    let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
+                                              using: SymmetricKey(data: Data(secret.utf8)))
+    return mac.map { String(format: "%02x", $0) }.joined()
+}
+
+func randomHex(_ bytes: Int) -> String {
+    var out = ""
+    for _ in 0..<bytes { out += String(format: "%02x", UInt8.random(in: 0...255)) }
+    return out
+}
+
+let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+var cfgKey = storedKeys()[args[1]] ?? ""
+
+if authMode == "token" {
+    sendSync("AUTH " + authResponse(args[3]))
+} else if authMode == "key" {
+    guard !cfgKey.isEmpty else {
+        fatal("Not paired with this machine",
+              "It is using device pairing, and this Mac has no stored key. Run once with the 6-digit code shown by receiver.py: --code 123456")
+    }
+    sendSync("AUTH " + authResponse(cfgKey))
+} else {
+    // Pairing: the code is shown on the Linux machine. --code skips the dialog.
+    let given = opt("--code", "")
+    let code = given.isEmpty ? (askForPairingCode() ?? "") : given
+    guard !code.isEmpty else { fatal("Pairing cancelled", "No pairing code was entered.") }
+    sendSync("AUTH " + authResponse(code))
+    let paired = readLine(fp) ?? ""
+    guard paired == "PAIRED" else {
+        fatal("Pairing failed", "The pairing code was not accepted. Codes are one-time and expire; restart receiver.py for a fresh one.")
+    }
+    cfgKey = randomHex(32)
+    sendSync("KEY \(cfgKey) \(deviceName)")
+    saveConfig(host: args[1], port: args[2], token: args[3],
+               options: Array(args.dropFirst(4)).filter { $0 != "--save" && $0 != "--code" },
+               key: cfgKey)
+    logLine("paired with \(args[1]) as \(deviceName)")
+}
+
 // The receiver appends its pointer capability to OK ("OK abs" / "OK rel"); an
 // older receiver sends a bare "OK", which simply means relative motion.
 let okLine = readLine(fp) ?? ""
 guard okLine.hasPrefix("OK") else {
-    fatal("Authentication failed", "The receiver rejected the token. Make sure both sides use the same --token.")
+    fatal("Authentication failed", "The receiver rejected this device. If it was re-paired or reset, pair again with --code.")
 }
-if absMotion && !okLine.contains("abs") {
+let receiverHasAbs = okLine.split(separator: " ").contains("abs")
+if okLine.contains("udp=") { seqP = true }
+if absMotion && !receiverHasAbs {
     print("receiver has no absolute pointer device (--no-abs?), using relative motion")
     absMotion = false
+}
+
+if useUDP {
+    if !receiverHasAbs {
+        print("--udp needs the absolute pointer device (do not use --no-abs); staying on tcp")
+        useUDP = false
+    } else if let (port, tok) = udpEndpoint(in: okLine) {
+        seqP = true
+        udpSock = connectUDP(host: args[1], port: port)
+        if udpSock >= 0 {
+            udpToken = tok
+            logLine("motion: udp \(args[1]):\(port)")
+        } else {
+            print("cannot reach udp port \(port); staying on tcp")
+        }
+    } else {
+        print("receiver offers no udp channel; staying on tcp")
+    }
 }
 print("connected to \(args[1])")
 
@@ -454,8 +639,18 @@ func flushMotion() -> Bool {
         let fy = Int(clamp(ry / H, 0, 1) * 32767)
         guard fx != lastSentX || fy != lastSentY else { return false }
         lastSentX = fx; lastSentY = fy
-        if debug { print("flush P \(fx) \(fy)") }
-        send("P \(fx) \(fy)")
+        let seq = nextSeq()
+        if udpSock >= 0 {
+            sendMotionUDP(fx, fy, seq)
+            // Low-rate TCP copy. If the datagrams are being dropped somewhere on
+            // the path, the cursor still moves coarsely instead of not at all.
+            if Date().timeIntervalSince(lastTcpMotion) > 0.25 {
+                lastTcpMotion = Date()
+                sendAbsLine(fx, fy, seq)
+            }
+        } else {
+            sendAbsLine(fx, fy, seq)
+        }
         return true
     }
     let dx = Int(pendDX)  // truncates toward zero, keeping the leftover's sign
@@ -481,7 +676,10 @@ func sendPos() {
     let fx = Int(clamp(rx / W, 0, 1) * 32767)
     let fy = Int(clamp(ry / H, 0, 1) * 32767)
     lastSentX = fx; lastSentY = fy
-    send("P \(fx) \(fy)")
+    let seq = nextSeq()
+    sendAbsLine(fx, fy, seq)
+    sendMotionUDP(fx, fy, seq)
+    lastTcpMotion = Date()
 }
 
 func enterRemote(x: Double, y: Double) {
@@ -511,7 +709,9 @@ func leaveRemote(to p: CGPoint?) {
     remote = false
     remoteArmed = false
     // move the Linux cursor off whatever it was resting on, then release keys
-    send("P \(Int(clamp(parkX / W, 0, 1) * 32767)) \(Int(clamp(parkY / H, 0, 1) * 32767))")
+    let px = Int(clamp(parkX / W, 0, 1) * 32767)
+    let py = Int(clamp(parkY / H, 0, 1) * 32767)
+    sendAbsLine(px, py, nextSeq())
     send("R")
     CGAssociateMouseAndMouseCursorPosition(1)
     showPointer()
@@ -616,6 +816,121 @@ func remoteMove(dx: Double, dy: Double) {
     queueMotion(dx: sx, dy: sy)
 }
 
+// MARK: - discovery
+
+/// Tailscale's CLI, wherever it happens to be installed. The GUI app ships a
+/// usable copy too, so Finder launches (minimal PATH) still work.
+func tailscalePath() -> String? {
+    let candidates = [
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ]
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+/// Online tailnet peers, as (name, address) pairs.
+func tailnetPeers(_ tool: String) -> [(String, String, Bool)] {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: tool)
+    p.arguments = ["status", "--json"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return [] }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let peers = obj["Peer"] as? [String: Any] else { return [] }
+    var out: [(String, String, Bool)] = []
+    for case let d as [String: Any] in peers.values {
+        guard let ips = d["TailscaleIPs"] as? [String],
+              let host = ips.first(where: { $0.contains(".") }) else { continue }
+        let name = (d["HostName"] as? String) ?? host
+        out.append((name, host, (d["Online"] as? Bool) == true))
+    }
+    return out
+}
+
+/// Connects and reads the CHALLENGE line, which also reveals how this receiver
+/// wants to be authenticated. "busy" means something accepted the TCP
+/// connection but did not speak Glide in time (usually another client attached).
+func probeGlide(host: String, port: Int, timeout: Double) -> String? {
+    var hints = addrinfo()
+    hints.ai_socktype = SOCK_STREAM
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, String(port), &hints, &res) == 0, let ai = res else { return nil }
+    defer { freeaddrinfo(res) }
+    let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    let flags = fcntl(fd, F_GETFL, 0)
+    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    var connected = connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0
+    if !connected && errno == EINPROGRESS {
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        if poll(&pfd, 1, Int32(timeout * 1000)) > 0 {
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+            connected = err == 0
+        }
+    }
+    guard connected else { return nil }
+    _ = fcntl(fd, F_SETFL, flags)
+    var tv = timeval()
+    // A zero timeval means "block forever", so make sure the sub-second part
+    // survives: a 0.8 s timeout must not become 0 s.
+    tv.tv_sec = Int(timeout)
+    tv.tv_usec = __darwin_suseconds_t((timeout - Double(Int(timeout))) * 1_000_000)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var buf = [CChar](repeating: 0, count: 256)
+    let n = read(fd, &buf, 255)
+    guard n > 0 else { return "busy" }
+    let line = String(cString: buf)
+    guard line.hasPrefix("CHALLENGE") else { return "busy" }
+    let parts = line.split(separator: " ")
+    return parts.count > 2 ? String(parts[2]) : "token"
+}
+
+/// (name, host, mode) discovered devices; mode nil entries are not stored.
+var discovered: [(String, String, String)] = []
+var discoveryRunning = false
+let discoverLock = NSLock()
+
+func refreshDevices() {
+    guard !discoveryRunning, let tool = tailscalePath() else { return }
+    discoveryRunning = true
+    let port = Int(args[2]) ?? 24800
+    DispatchQueue.global(qos: .utility).async {
+        let peers = tailnetPeers(tool)
+        var found: [(String, String, String)] = []
+        let lock = NSLock()
+        let current = args[1]
+        DispatchQueue.concurrentPerform(iterations: peers.count) { i in
+            let (name, host, online) = peers[i]
+            guard online else {
+                lock.lock(); found.append((name, host, "offline")); lock.unlock()
+                return
+            }
+            if host == current {
+                // Ourselves: the receiver serves one client, so probing would
+                // just report "busy". Show it as connected instead.
+                lock.lock(); found.append((name, host, "current")); lock.unlock()
+                return
+            }
+            if let mode = probeGlide(host: host, port: port, timeout: 0.5) {
+                lock.lock(); found.append((name, host, mode)); lock.unlock()
+            }
+        }
+        DispatchQueue.main.async {
+            discovered = found.sorted { $0.0.lowercased() < $1.0.lowercased() }
+            discoveryRunning = false
+        }
+    }
+}
+
 // MARK: - menu bar
 
 /// Status item + menu. The menu is rebuilt every time it opens (see
@@ -628,6 +943,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// True while the event tap is unavailable because the bundle has not been
     /// granted Input Monitoring / Accessibility yet.
     var needsPermission = false
+    /// Live label above the speed slider, updated while dragging.
+    private var speedLabel: NSMenuItem?
+    private var sliderContainer: NSView?
+    private var speedSlider: NSSlider?
 
     override init() {
         super.init()
@@ -681,15 +1000,61 @@ final class MenuBar: NSObject, NSMenuDelegate {
         add(to: menu, remote ? "Take pointer back to Mac" : "Send pointer to Linux",
             #selector(toggleControl))
 
+        let devicesItem = NSMenuItem(title: "Linux machine", action: nil, keyEquivalent: "")
+        let devicesMenu = NSMenu()
+        devicesMenu.autoenablesItems = false
+        if discovered.isEmpty {
+            let row = NSMenuItem(title: discoveryRunning ? "Scanning…" : "None found",
+                                 action: nil, keyEquivalent: "")
+            row.isEnabled = false
+            devicesMenu.addItem(row)
+        } else {
+            for (name, host, mode) in discovered {
+                let state: String
+                switch mode {
+                case "current": state = "connected"
+                case "offline": state = "offline"
+                case "pair":    state = "needs pairing"
+                case "key":     state = "paired"
+                case "busy":    state = "in use"
+                default:        state = "token"
+                }
+                let row = NSMenuItem(title: "\(name) — \(state)",
+                                     action: #selector(connectTo(_:)), keyEquivalent: "")
+                row.target = self
+                row.representedObject = host
+                row.state = (host == args[1]) ? .on : .off
+                if mode == "offline" || mode == "current" { row.isEnabled = false }
+                devicesMenu.addItem(row)
+            }
+        }
+        devicesMenu.addItem(.separator())
+        add(to: devicesMenu, "Rescan", #selector(rescanDevices))
+        add(to: devicesMenu, "Connect to host…", #selector(askForHost))
+        devicesItem.submenu = devicesMenu
+        menu.addItem(devicesItem)
+
         let speedItem = NSMenuItem(title: String(format: "Pointer speed %.2f×", speed),
                                    action: nil, keyEquivalent: "")
-        let speedMenu = NSMenu()
-        speedMenu.autoenablesItems = false
-        add(to: speedMenu, "Faster", #selector(faster))
-        add(to: speedMenu, "Slower", #selector(slower))
-        add(to: speedMenu, "Reset to 0.50×", #selector(resetSpeed))
-        speedItem.submenu = speedMenu
+        speedItem.isEnabled = false
+        speedLabel = speedItem
         menu.addItem(speedItem)
+
+        // A slider item view sits flush against the menu's left edge, so wrap it
+        // in a container and give it the same width as the widest row. That is
+        // what keeps it centred under the text instead of jammed left.
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        let slider = NSSlider(value: speed, minValue: 0.05, maxValue: 4.0,
+                              target: self, action: #selector(speedChanged(_:)))
+        slider.isContinuous = true            // update while dragging, not on release
+        slider.controlSize = .small
+        slider.frame = NSRect(x: 16, y: 2, width: 188, height: 20)
+        container.addSubview(slider)
+        let sliderItem = NSMenuItem()
+        sliderItem.view = container
+        menu.addItem(sliderItem)
+        sliderContainer = container
+        speedSlider = slider
 
         let clip = add(to: menu, "Sync clipboard", #selector(toggleClipboard))
         clip.state = useClipboard ? .on : .off
@@ -702,6 +1067,21 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         add(to: menu, "Quit Glide", #selector(quit))
+        layoutSpeedSlider()
+    }
+
+    /// Sizes the slider container to the widest menu row so the track is inset
+    /// evenly instead of hugging the left edge.
+    private func layoutSpeedSlider() {
+        guard let container = sliderContainer, let slider = speedSlider else { return }
+        let font = NSFont.menuFont(ofSize: 0)
+        var widest: CGFloat = 0
+        for item in menu.items where item.view == nil && !item.isSeparatorItem {
+            widest = max(widest, (item.title as NSString).size(withAttributes: [.font: font]).width)
+        }
+        let width = max(200, widest + 52)
+        container.frame = NSRect(x: 0, y: 0, width: width, height: 24)
+        slider.frame = NSRect(x: 18, y: 2, width: width - 36, height: 20)
     }
 
     @discardableResult
@@ -717,9 +1097,33 @@ final class MenuBar: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    @objc private func faster() { speed = clamp(speed + speedStep, 0.05, 8) }
-    @objc private func slower() { speed = clamp(speed - speedStep, 0.05, 8) }
-    @objc private func resetSpeed() { speed = 0.5 }
+    @objc private func rescanDevices() {
+        refreshDevices()
+        refresh()
+    }
+
+    /// Switching machine rewrites the saved target and relaunches, which is the
+    /// only clean way to drop the existing socket and event-tap state.
+    @objc private func connectTo(_ item: NSMenuItem) {
+        guard let host = item.representedObject as? String else { return }
+        let sameHost = stringField(loadConfig()["host"]) == host
+        saveConfig(host: host, port: args[2],
+                   token: sameHost ? (stringField(loadConfig()["token"]) ?? "") : "",
+                   options: persistedOptions())
+        restart()
+    }
+
+    @objc private func askForHost() {
+        guard let cfg = promptForConfig() else { return }
+        saveConfig(host: cfg.host, port: cfg.port, token: cfg.token,
+                   options: persistedOptions())
+        restart()
+    }
+
+    @objc private func speedChanged(_ sender: NSSlider) {
+        speed = clamp(sender.doubleValue, 0.05, 8)
+        speedLabel?.title = String(format: "Pointer speed %.2f×", speed)
+    }
 
     @objc private func toggleClipboard() {
         useClipboard.toggle()
@@ -917,6 +1321,7 @@ let trusted = AXIsProcessTrustedWithOptions(
     [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
 
 menuBar = MenuBar()
+refreshDevices()
 menuBar?.needsPermission = !(trusted && installTap())
 
 if menuBar?.needsPermission == true {
@@ -947,6 +1352,12 @@ let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true)
 }
 pointerWatchdog.tolerance = 0.05
 
+// Refresh the device list in the background so opening the menu never blocks.
+let discoverTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+    refreshDevices()
+}
+discoverTimer.tolerance = 20
+
 // Terminate cleanly on SIGTERM/SIGINT (pkill during an install, Ctrl-C from a
 // terminal, Activity Monitor). Without this the process dies while the cursor is
 // disassociated and the Mac pointer stays frozen — a bad way to find out a
@@ -965,5 +1376,5 @@ for sig in [SIGTERM, SIGINT] {
     signalSources.append(src)
 }
 
-print("Glide is in the menu bar. Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative"). Menu icon or Ctrl+Opt+Cmd+L to switch. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc or the menu.")
+logLine("Glide is in the menu bar. Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative")\(udpSock >= 0 ? "+udp" : ""). Menu icon or Ctrl+Opt+Cmd+L to switch. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc or the menu.")
 app.run()
