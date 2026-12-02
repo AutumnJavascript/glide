@@ -1005,13 +1005,17 @@ func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
         var found: [(String, String, String)] = []
         let lock = NSLock()
         let current = args[1]
+        // Only skip probing the saved host while we are actually attached to it.
+        // Disconnected, it is the machine the user most wants to click, so it
+        // must be probed and stay enabled.
+        let attached = linkOpen
         DispatchQueue.concurrentPerform(iterations: peers.count) { i in
             let (name, host, online) = peers[i]
             guard online else {
                 lock.lock(); found.append((name, host, "offline")); lock.unlock()
                 return
             }
-            if host == current {
+            if attached && host == current {
                 // Ourselves: the receiver serves one client, so probing would
                 // just report "busy". Show it as connected instead.
                 lock.lock(); found.append((name, host, "current")); lock.unlock()
@@ -1113,7 +1117,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
         }
         devicesMenu.addItem(.separator())
-        add(to: devicesMenu, "Rescan", #selector(rescanDevices))
+        // A plain menu item dismisses the menu when chosen, which made "Rescan"
+        // feel like being kicked out. A control inside an item view does not.
+        let rescanItem = NSMenuItem()
+        let rescan = NSButton(title: "Rescan", target: self,
+                              action: #selector(rescanDevices))
+        rescan.isBordered = false
+        rescan.alignment = .left
+        rescan.font = NSFont.menuFont(ofSize: 0)
+        rescan.contentTintColor = .controlAccentColor
+        rescan.frame = NSRect(x: 14, y: 0, width: 160, height: 22)
+        rescanItem.view = rescan
+        devicesMenu.addItem(rescanItem)
         add(to: devicesMenu, "Connect to host…", #selector(askForHost))
     }
 
@@ -1155,6 +1170,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
 
         let devicesItem = NSMenuItem(title: "Linux machine", action: nil, keyEquivalent: "")
+        devicesItem.isEnabled = true   // a submenu row, never a command
         let devicesMenu = NSMenu()
         devicesMenu.autoenablesItems = false
         self.devicesMenu = devicesMenu
