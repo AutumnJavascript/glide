@@ -799,6 +799,9 @@ func leaveRemote(to p: CGPoint?) {
 
 // Mac cursor hit the configured edge while pushing outward?
 func tryEnter(loc: CGPoint, dx: Double, dy: Double) -> Bool {
+    // No link means nowhere to send the pointer: let it behave normally at the
+    // screen edge instead of freezing it for a machine we are not talking to.
+    guard linkOpen else { return false }
     // fast path: nothing to do unless the cursor is touching the screen edges
     let nearEdge = loc.x >= bounds.maxX - 1 || loc.x <= bounds.minX ||
                    loc.y <= bounds.minY || loc.y >= bounds.maxY - 1
@@ -1192,6 +1195,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleControl() {
+        guard linkOpen else { return refresh() }
         if remote { leaveRemote(to: nil) } else { enterRemote(x: W / 2, y: H / 2) }
         refresh()
     }
@@ -1392,7 +1396,13 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         }
         if combo && code == 37 {                          // Ctrl+Opt+Cmd+L
             if type == .keyDown {
-                if remote { leaveRemote(to: nil) } else { enterRemote(x: W / 2, y: H / 2) }
+                if !linkOpen {
+                    logLine("toggle ignored: disconnected")
+                } else if remote {
+                    leaveRemote(to: nil)
+                } else {
+                    enterRemote(x: W / 2, y: H / 2)
+                }
             }
             return nil
         }
