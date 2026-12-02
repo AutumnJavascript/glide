@@ -49,7 +49,9 @@ app.setActivationPolicy(.accessory)
 
 // MARK: - arguments
 
-let configPath = ("~/.config/glide/sender.json" as NSString).expandingTildeInPath
+// GLIDE_CONFIG overrides the path so tests can never scribble on the real config.
+let configPath = ProcessInfo.processInfo.environment["GLIDE_CONFIG"]
+    ?? ("~/.config/glide/sender.json" as NSString).expandingTildeInPath
 
 func doubleField(_ v: Any?) -> Double? {
     if let d = v as? Double { return d }
