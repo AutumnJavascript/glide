@@ -221,7 +221,20 @@ func opt(_ name: String, _ def: String) -> String {
 }
 
 enum Edge: String { case right, left, top, bottom }
-let edge = Edge(rawValue: opt("--edge", "right")) ?? .right
+var edge = Edge(rawValue: opt("--edge", "right")) ?? .right
+
+/// Moves the Linux screen to another side of the Mac and remembers it, by
+/// rewriting the --edge value in the saved flag list.
+func applyEdge(_ e: Edge) {
+    edge = e
+    if let i = args.firstIndex(of: "--edge"), i + 1 < args.count {
+        args[i + 1] = e.rawValue
+    } else {
+        args.append(contentsOf: ["--edge", e.rawValue])
+    }
+    patchConfig { $0["options"] = persistedOptions() }
+    logLine("Linux screen edge set to \(e.rawValue)")
+}
 let dims = opt("--remote", "1920x1080").split(separator: "x").compactMap { Double($0) }
 let W: Double = dims.count == 2 ? dims[0] : 1920
 let H: Double = dims.count == 2 ? dims[1] : 1080
@@ -1192,6 +1205,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
         devicesItem.submenu = devicesMenu
         menu.addItem(devicesItem)
 
+        let edgeItem = NSMenuItem(title: "Linux screen edge", action: nil, keyEquivalent: "")
+        let edgeMenu = NSMenu()
+        edgeMenu.autoenablesItems = false
+        for candidate in [Edge.right, .left, .top, .bottom] {
+            let row = NSMenuItem(title: candidate.rawValue.capitalized,
+                                 action: #selector(pickEdge(_:)), keyEquivalent: "")
+            row.target = self
+            row.representedObject = candidate.rawValue
+            row.state = (edge == candidate) ? .on : .off
+            edgeMenu.addItem(row)
+        }
+        edgeItem.submenu = edgeMenu
+        menu.addItem(edgeItem)
+
         let speedItem = NSMenuItem(title: String(format: "Pointer speed %.2f×", speed),
                                    action: nil, keyEquivalent: "")
         speedItem.isEnabled = false
@@ -1319,6 +1346,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
         args[2] = cfg.port
         args[3] = cfg.token
         reconnectNow()
+        refresh()
+    }
+
+    @objc private func pickEdge(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let e = Edge(rawValue: raw) else { return }
+        applyEdge(e)
         refresh()
     }
 
