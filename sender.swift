@@ -72,6 +72,9 @@ func loadConfig() -> [String: Any] {
 
 /// False once the link is closed, either by the menu or by the peer hanging up.
 var linkOpen = false
+/// Bumped for every connection, so a reader thread from an old link cannot
+/// report the new one as lost.
+var linkGeneration = 0
 
 /// Device keys are stored per host, so switching machines does not leave a key
 /// from the wrong one in place.
@@ -263,6 +266,10 @@ var useUDP = args.contains("--udp")
 if useUDP { absMotion = true }
 // Hide the Mac cursor while Linux has the pointer (default on).
 var hideCursor = !args.contains("--no-hide-cursor")
+// What the user asked for, before a connection may downgrade it for a receiver
+// that lacks the absolute pointer. Reconnect restores these.
+let wantAbsMotion = absMotion
+let wantUseUDP = useUDP
 // Where the Linux cursor is parked when control returns to the Mac, in Linux pixels.
 // Pick a spot with no tabs or buttons under it, e.g. --park 1400,880
 let parkParts = opt("--park", "").split(separator: ",").compactMap { Double($0) }
@@ -583,13 +590,32 @@ func establish(promptForCode: Bool) -> Bool {
         }
     }
 
+    linkGeneration += 1
+    let generation = linkGeneration
     linkOpen = true
     logLine("connected to \(args[1])")
     DispatchQueue.global().async {
         while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
-        DispatchQueue.main.async { linkLost() }
+        fclose(fp)   // the reader owns the FILE now
+        DispatchQueue.main.async {
+            if generation == linkGeneration { linkLost() }
+        }
     }
     return true
+}
+
+/// Tears the current link down and dials again without relaunching, so the menu
+/// bar icon never blinks out.
+func reconnectNow(prompt: Bool = true) {
+    linkOpen = false
+    if sock >= 0 { shutdown(sock, SHUT_RDWR); sock = -1 }
+    if udpSock >= 0 { close(udpSock); udpSock = -1 }
+    seqP = false
+    lastSentX = Int.min; lastSentY = Int.min
+    absMotion = wantAbsMotion
+    useUDP = wantUseUDP
+    _ = establish(promptForCode: prompt)
+    menuBar?.refresh()
 }
 
 // Launch connects only when it can do so without asking. A receiver that wants a
@@ -1248,7 +1274,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         keys[host] = nil
         patchConfig { $0["keys"] = keys }
         logLine("forgot pairing for \(host)")
-        restart()
+        reconnectNow()
+        refresh()
     }
 
     @objc private func doDisconnect() {
@@ -1259,7 +1286,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// Reconnecting is a relaunch: it is the only clean way to rebuild the
     /// socket and handshake state, and it keeps the menu bar item in place.
     @objc private func doReconnect() {
-        restart()
+        reconnectNow()
+        refresh()
     }
 
     @objc private func rescanDevices() {
@@ -1278,15 +1306,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
         saveConfig(host: host, port: args[2],
                    token: sameHost ? (stringField(loadConfig()["token"]) ?? "") : "",
                    options: persistedOptions())
-        patchConfig { $0["pairNow"] = true }   // choosing it is consent to pair
-        restart()
+        args[1] = host            // choosing it is consent to pair
+        reconnectNow()
+        refresh()
     }
 
     @objc private func askForHost() {
         guard let cfg = promptForConfig() else { return }
         saveConfig(host: cfg.host, port: cfg.port, token: cfg.token,
                    options: persistedOptions())
-        restart()
+        args[1] = cfg.host
+        args[2] = cfg.port
+        args[3] = cfg.token
+        reconnectNow()
+        refresh()
     }
 
     @objc private func speedChanged(_ sender: NSSlider) {
@@ -1327,9 +1360,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         drainSends()
         restorePointer()
         if Bundle.main.bundlePath.hasSuffix(".app") {
+            // `open -n` would start the replacement before this process is gone,
+            // so two menu bar icons flap. Wait for our pid to disappear first.
+            let path = Bundle.main.bundlePath
+            let pid = ProcessInfo.processInfo.processIdentifier
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = ["-n", Bundle.main.bundlePath]
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c",
+                           "while kill -0 \(pid) 2>/dev/null; do sleep 0.1; done; /usr/bin/open \"\(path)\""]
             try? p.run()
         }
         exit(0)
