@@ -1118,6 +1118,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
             add(to: menu, remote ? "Take pointer back to Mac" : "Send pointer to Linux",
                 #selector(toggleControl))
             add(to: menu, "Disconnect", #selector(doDisconnect))
+            if storedKeys()[args[1]] != nil {
+                add(to: menu, "Forget pairing", #selector(forgetPairing))
+            }
         } else {
             add(to: menu, "Reconnect", #selector(doReconnect))
         }
@@ -1191,6 +1194,27 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func toggleControl() {
         if remote { leaveRemote(to: nil) } else { enterRemote(x: W / 2, y: H / 2) }
         refresh()
+    }
+
+    /// Drops this Mac's stored device key for the current host. The Linux side
+    /// must also be told (--reset-pairing or --pair-new) before it will offer a
+    /// new code, because it stops advertising pairing once it knows a device.
+    @objc private func forgetPairing() {
+        let host = args[1]
+        var keys = storedKeys()
+        guard keys[host] != nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Forget pairing with \(host)?"
+        alert.informativeText = "This Mac will need the Linux machine's pairing code to connect again. "
+            + "Run receiver.py --reset-pairing or --pair-new on the Linux machine first, or it will keep refusing."
+        alert.addButton(withTitle: "Forget")
+        alert.addButton(withTitle: "Cancel")
+        app.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        keys[host] = nil
+        patchConfig { $0["keys"] = keys }
+        logLine("forgot pairing for \(host)")
+        restart()
     }
 
     @objc private func doDisconnect() {

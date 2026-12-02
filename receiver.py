@@ -497,6 +497,8 @@ def main():
     ap.add_argument("--token", help="legacy shared token; omit to use device pairing")
     ap.add_argument("--reset-pairing", action="store_true",
                     help="forget every paired device, then exit")
+    ap.add_argument("--forget", metavar="NAME",
+                    help="forget one paired device by name, then exit")
     ap.add_argument("--pair-new", action="store_true",
                     help="show a fresh pairing code even if devices are already paired")
     ap.add_argument("--pair-minutes", type=int, default=10)
@@ -509,7 +511,16 @@ def main():
     if args.reset_pairing:
         pairing.devices = {}
         pairing.save()
-        print("paired devices forgotten")
+        print("paired devices forgotten; restart to get a pairing code")
+        return
+    if args.forget:
+        if pairing.devices.pop(args.forget, None) is not None:
+            pairing.save()
+            print("forgot %s (restart with --pair-new to pair it again)" % args.forget)
+        else:
+            print("no paired device called %r" % args.forget)
+            if pairing.devices:
+                print("paired: " + ", ".join(sorted(pairing.devices)))
         return
     if args.token:
         print("auth: legacy shared token")
