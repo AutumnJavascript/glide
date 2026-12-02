@@ -996,7 +996,7 @@ var lastScan = Date.distantPast
 /// menu can be repopulated in place.
 func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
     guard !discoveryRunning, let tool = tailscalePath() else { return }
-    guard force || Date().timeIntervalSince(lastScan) > 3 else { onDone?(); return }
+    guard force || Date().timeIntervalSince(lastScan) > 1 else { onDone?(); return }
     discoveryRunning = true
     lastScan = Date()
     let port = Int(args[2]) ?? 24800
@@ -1117,18 +1117,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
         }
         devicesMenu.addItem(.separator())
-        // A plain menu item dismisses the menu when chosen, which made "Rescan"
-        // feel like being kicked out. A control inside an item view does not.
-        let rescanItem = NSMenuItem()
-        let rescan = NSButton(title: "Rescan", target: self,
-                              action: #selector(rescanDevices))
-        rescan.isBordered = false
-        rescan.alignment = .left
-        rescan.font = NSFont.menuFont(ofSize: 0)
-        rescan.contentTintColor = .controlAccentColor
-        rescan.frame = NSRect(x: 14, y: 0, width: 160, height: 22)
-        rescanItem.view = rescan
-        devicesMenu.addItem(rescanItem)
         add(to: devicesMenu, "Connect to host…", #selector(askForHost))
     }
 
