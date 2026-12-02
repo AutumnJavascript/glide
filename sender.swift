@@ -51,6 +51,13 @@ app.setActivationPolicy(.accessory)
 
 let configPath = ("~/.config/glide/sender.json" as NSString).expandingTildeInPath
 
+func doubleField(_ v: Any?) -> Double? {
+    if let d = v as? Double { return d }
+    if let n = v as? NSNumber { return n.doubleValue }
+    if let s = v as? String { return Double(s) }
+    return nil
+}
+
 func stringField(_ v: Any?) -> String? {
     if let s = v as? String { return s }
     if let n = v as? NSNumber { return n.stringValue }
@@ -69,19 +76,29 @@ func storedKeys() -> [String: String] {
     (loadConfig()["keys"] as? [String: String]) ?? [:]
 }
 
-func saveConfig(host: String, port: String, token: String, options: [String],
-                key: String? = nil) {
+func writeConfig(_ obj: [String: Any]) {
     let dir = (configPath as NSString).deletingLastPathComponent
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
                                              attributes: [.posixPermissions: 0o700])
-    var keys = storedKeys()
-    if let k = key, !k.isEmpty { keys[host] = k }
-    let obj: [String: Any] = ["host": host, "port": port, "token": token,
-                              "options": options, "keys": keys]
     guard let d = try? JSONSerialization.data(withJSONObject: obj,
                                               options: [.prettyPrinted, .sortedKeys]) else { return }
     try? d.write(to: URL(fileURLWithPath: configPath), options: [.atomic])
     try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath)
+}
+
+/// Makes a local edit to the saved config without disturbing the rest of it.
+func patchConfig(_ body: (inout [String: Any]) -> Void) {
+    var cfg = loadConfig()
+    body(&cfg)
+    writeConfig(cfg)
+}
+
+func saveConfig(host: String, port: String, token: String, options: [String],
+                key: String? = nil) {
+    var keys = storedKeys()
+    if let k = key, !k.isEmpty { keys[host] = k }
+    writeConfig(["host": host, "port": port, "token": token,
+                 "options": options, "keys": keys])
 }
 
 // Launching from Finder passes no arguments, so fall back to the config that
@@ -207,7 +224,27 @@ let debug = args.contains("--debug")
 // Pointer gain on the raw device deltas. 1.0 forwards the device counts 1:1;
 // the Linux compositor applies its own pointer acceleration on top, so in
 // practice something well under 1.0 usually matches the Mac's feel.
-var speed = max(0.05, Double(opt("--speed", "0.5")) ?? 0.5)
+let speedArg = opt("--speed", "")
+var speed = max(0.05, speedArg.isEmpty
+                ? (doubleField(loadConfig()["speed"]) ?? 0.5)
+                : (Double(speedArg) ?? 0.5))
+
+/// Debounced so dragging the slider does not rewrite the file on every tick.
+var speedSaveItem: DispatchWorkItem?
+func persistSpeed() {
+    speedSaveItem?.cancel()
+    let value = speed
+    let item = DispatchWorkItem { patchConfig { $0["speed"] = value } }
+    speedSaveItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: item)
+}
+
+/// Cancels the debounce and writes immediately, for restart/quit.
+func flushSpeedSave() {
+    speedSaveItem?.cancel()
+    speedSaveItem = nil
+    patchConfig { $0["speed"] = speed }
+}
 var speedStep = max(0.01, Double(opt("--speed-step", "0.05")) ?? 0.05)
 // Motion is accumulated for this long before going on the wire. 8 ms is one
 // high-refresh frame; the extra latency is imperceptible but it cuts one
@@ -1123,6 +1160,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     @objc private func speedChanged(_ sender: NSSlider) {
         speed = clamp(sender.doubleValue, 0.05, 8)
         speedLabel?.title = String(format: "Pointer speed %.2f×", speed)
+        persistSpeed()
     }
 
     @objc private func toggleClipboard() {
@@ -1152,6 +1190,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// macOS often keeps reporting "not trusted" for a process that was already
     /// running when the switch was flipped, so offer a clean relaunch.
     @objc private func restart() {
+        flushSpeedSave()
         if remote { send("R") }
         drainSends()
         restorePointer()
@@ -1165,6 +1204,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     @objc private func quit() {
+        flushSpeedSave()
         if remote { send("R") }
         drainSends()          // let the R reach the wire before we exit
         restorePointer()      // never leave the Mac cursor frozen
@@ -1264,6 +1304,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         if combo && (code == 24 || code == 27) {
             if type == .keyDown {
                 speed = clamp(speed + (code == 24 ? speedStep : -speedStep), 0.05, 8)
+                persistSpeed()
                 print("speed \(String(format: "%.2f", speed))x" +
                       (remote ? "" : " (will apply on the Linux side)"))
             }
