@@ -1,7 +1,13 @@
-// macOS sender, v2: edge crossing, hotkey handoff, clipboard sync.
+// macOS sender + menu bar app.
 //
-// Build:  swiftc -O sender.swift -o sender
-// Run:    ./sender <host> <port> <token> [--edge right] [--remote 1920x1080] [--no-clipboard]
+// Build:  ./build.sh                  (builds ./sender and Glide.app)
+// Run:    open Glide.app              (menu bar icon; first run asks for permission)
+//         ./sender <host> <port> <token> [options]   (same app, from a terminal)
+//
+// The menu bar icon shows who owns the pointer and offers control toggle,
+// pointer speed, clipboard sync and quit. Arguments given on the command line
+// are remembered in ~/.config/glide/sender.json, which is what a double-clicked
+// Glide.app connects with when it is launched without arguments.
 //
 //   --edge     which side of the Mac screen the Linux screen sits on:
 //              right (default), left, top, bottom
@@ -29,15 +35,124 @@ import Foundation
 import CoreGraphics
 import AppKit
 import CryptoKit
+import ApplicationServices
 
 signal(SIGPIPE, SIG_IGN)
 
+// Menu bar app: no Dock icon and no app-switcher entry. NSApplication has to
+// exist before any AppKit UI (the status item, an alert) is created.
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+
 // MARK: - arguments
 
-let args = CommandLine.arguments
-guard args.count >= 4 else {
-    print("usage: sender <host> <port> <token> [--edge right|left|top|bottom] [--remote WxH] [--no-clipboard]")
+let configPath = ("~/.config/glide/sender.json" as NSString).expandingTildeInPath
+
+func stringField(_ v: Any?) -> String? {
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return nil
+}
+
+func loadConfig() -> [String: Any] {
+    guard let d = FileManager.default.contents(atPath: configPath),
+          let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+    return o
+}
+
+func saveConfig(host: String, port: String, token: String) {
+    let dir = (configPath as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+    let obj: [String: Any] = ["host": host, "port": port, "token": token]
+    guard let d = try? JSONSerialization.data(withJSONObject: obj,
+                                              options: [.prettyPrinted, .sortedKeys]) else { return }
+    try? d.write(to: URL(fileURLWithPath: configPath), options: [.atomic])
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath)
+}
+
+// Launching from Finder passes no arguments, so fall back to the config that
+// the first terminal run writes.
+let launchedFromFinder = CommandLine.arguments.count < 4
+
+/// Fatal setup error: always on stderr, plus a dialog when there is no terminal
+/// to print to (a double-clicked app would otherwise fail completely silently).
+func fatal(_ title: String, _ body: String) -> Never {
+    FileHandle.standardError.write("\(title): \(body)\n".data(using: .utf8)!)
+    if launchedFromFinder {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = body
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        app.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
     exit(1)
+}
+
+/// First-run setup for the .app: there is no terminal to type a command into,
+/// so ask for the three values directly and remember them.
+func promptForConfig() -> (host: String, port: String, token: String)? {
+    var hostText = "", portText = "24800", tokenText = ""
+    var badAttempt = false
+    while true {
+        let alert = NSAlert()
+        alert.messageText = "Connect Glide to your Linux machine"
+        alert.informativeText = (badAttempt ? "Please fill in all three fields.\n\n" : "")
+            + "Host is the Linux machine's IP or name. The token must match "
+            + "the one receiver.py was started with."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 92))
+        func field(_ y: CGFloat, _ placeholder: String, _ value: String,
+                   secure: Bool = false) -> NSTextField {
+            let tf: NSTextField = secure
+                ? NSSecureTextField(frame: NSRect(x: 0, y: y, width: 340, height: 24))
+                : NSTextField(frame: NSRect(x: 0, y: y, width: 340, height: 24))
+            tf.placeholderString = placeholder
+            tf.stringValue = value
+            box.addSubview(tf)
+            return tf
+        }
+        let host = field(64, "192.168.1.42", hostText)
+        let port = field(32, "24800", portText)
+        let token = field(0, "token from receiver.py --token", tokenText, secure: true)
+        alert.accessoryView = box
+
+        app.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { alert.window.makeFirstResponder(host) }
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+
+        hostText = host.stringValue.trimmingCharacters(in: .whitespaces)
+        portText = port.stringValue.trimmingCharacters(in: .whitespaces)
+        tokenText = token.stringValue
+        if !hostText.isEmpty, Int(portText) != nil, !tokenText.isEmpty {
+            return (hostText, portText, tokenText)
+        }
+        badAttempt = true
+    }
+}
+
+var args = CommandLine.arguments
+if args.count < 4 {
+    let c = loadConfig()
+    if let h = stringField(c["host"]), let p = stringField(c["port"]), let t = stringField(c["token"]) {
+        args = [args[0], h, p, t]
+    } else {
+        // Nothing to connect with: ask, whether this was a double-click or a
+        // bare `./sender`. Cancelling just exits.
+        guard let cfg = promptForConfig() else { exit(0) }
+        args = [args[0], cfg.host, cfg.port, cfg.token]
+    }
+}
+// Remember where to connect, so the .app works on the next double-click. Do not
+// overwrite an existing config from a command-line run unless --save is given:
+// a quick `./sender 127.0.0.1 24892 t` test would otherwise repoint the
+// installed app at localhost. The first run (or the config prompt) still saves.
+if args.contains("--save") || loadConfig()["host"] == nil {
+    saveConfig(host: args[1], port: args[2], token: args[3])
 }
 func opt(_ name: String, _ def: String) -> String {
     if let i = args.firstIndex(of: name), i + 1 < args.count { return args[i + 1] }
@@ -49,7 +164,7 @@ let edge = Edge(rawValue: opt("--edge", "right")) ?? .right
 let dims = opt("--remote", "1920x1080").split(separator: "x").compactMap { Double($0) }
 let W: Double = dims.count == 2 ? dims[0] : 1920
 let H: Double = dims.count == 2 ? dims[1] : 1080
-let useClipboard = !args.contains("--no-clipboard")
+var useClipboard = !args.contains("--no-clipboard")
 let debug = args.contains("--debug")
 // Pointer gain on the raw device deltas. 1.0 forwards the device counts 1:1;
 // the Linux compositor applies its own pointer acceleration on top, so in
@@ -65,6 +180,8 @@ let batchMs = max(1.0, Double(opt("--batch", "8")) ?? 8)
 // acceleration never enters the picture. Position (and therefore edge crossing)
 // is then exact at any speed. Requires the receiver's absolute pointer device.
 var absMotion = args.contains("--abs-motion")
+// Hide the Mac cursor while Linux has the pointer (default on).
+var hideCursor = !args.contains("--no-hide-cursor")
 // Where the Linux cursor is parked when control returns to the Mac, in Linux pixels.
 // Pick a spot with no tabs or buttons under it, e.g. --park 1400,880
 let parkParts = opt("--park", "").split(separator: ",").compactMap { Double($0) }
@@ -87,12 +204,13 @@ func connectTo(host: String, port: String) -> Int32 {
     hints.ai_socktype = SOCK_STREAM
     var res: UnsafeMutablePointer<addrinfo>?
     guard getaddrinfo(host, port, &hints, &res) == 0, let ai = res else {
-        print("cannot resolve \(host)"); exit(1)
+        fatal("Cannot find \(host)", "Check the host name or IP address, and that DNS/avahi can resolve it.")
     }
     defer { freeaddrinfo(res) }
     let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
     guard connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 else {
-        print("cannot connect to \(host):\(port)"); exit(1)
+        fatal("Cannot connect to \(host):\(port)",
+              "Is receiver.py running on that machine, and is port \(port) reachable?")
     }
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -101,10 +219,60 @@ func connectTo(host: String, port: String) -> Int32 {
 
 let sock = connectTo(host: args[1], port: args[2])
 
+// The app normally runs from Finder, where stdout goes nowhere. Keep a small log
+// so a "why did the pointer do that" question can actually be answered.
+let logPath = ("~/Library/Logs/Glide.log" as NSString).expandingTildeInPath
+let logQueue = DispatchQueue(label: "glide.log")
+
+func logLine(_ s: String) {
+    print(s)
+    logQueue.async {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = Data("\(ts) \(s)\n".utf8)
+        if let h = FileHandle(forWritingAtPath: logPath) {
+            h.seekToEndOfFile()
+            h.write(line)
+            try? h.close()
+        } else {
+            try? line.write(to: URL(fileURLWithPath: logPath))
+        }
+    }
+}
+
+// Hide the local cursor while the other machine owns the pointer. Hiding is the
+// only reliable way to keep the Mac pointer out of sight: a session-level event
+// tap cannot stop the cursor from being moved, it only stops the click.
+var cursorHides = 0
+
+func hidePointer() {
+    guard hideCursor else { return }
+    CGDisplayHideCursor(CGMainDisplayID())
+    cursorHides += 1
+}
+
+// macOS re-shows the cursor on pointer motion, so a single hide at handoff does
+// not survive. Re-assert it while moving, throttled so it stays cheap.
+var lastHideAttempt = Date.distantPast
+func keepCursorHidden() {
+    guard hideCursor else { return }
+    guard Date().timeIntervalSince(lastHideAttempt) > 0.05 else { return }
+    lastHideAttempt = Date()
+    CGDisplayHideCursor(CGMainDisplayID())
+    cursorHides += 1
+}
+
+func showPointer() {
+    while cursorHides > 0 {
+        CGDisplayShowCursor(CGMainDisplayID())
+        cursorHides -= 1
+    }
+}
+
 // Restore normal pointer tracking. Every exit path must call this, otherwise a
-// crash or a dropped link leaves the Mac cursor disassociated (frozen).
+// crash or a dropped link leaves the Mac cursor disassociated (frozen) or hidden.
 func restorePointer() {
     CGAssociateMouseAndMouseCursorPosition(1)
+    showPointer()
 }
 
 // Writes go through a private serial queue. A blocking write() inside the event
@@ -155,9 +323,10 @@ func readLine(_ fp: UnsafeMutablePointer<FILE>) -> String? {
 }
 
 // challenge-response: the token itself never crosses the wire
-guard let fp = fdopen(sock, "r") else { print("fdopen failed"); exit(1) }
+guard let fp = fdopen(sock, "r") else { fatal("Socket error", "fdopen failed on the connected socket.") }
 guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
-    print("no challenge from receiver: is it the v2 receiver.py?"); exit(1)
+    fatal("No challenge from the receiver",
+          "That host answered, but not with the Glide v2 handshake. Is receiver.py v2 running there?")
 }
 let nonce = String(challenge.dropFirst("CHALLENGE ".count))
 let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
@@ -166,12 +335,17 @@ sendSync("AUTH " + mac.map { String(format: "%02x", $0) }.joined())
 // The receiver appends its pointer capability to OK ("OK abs" / "OK rel"); an
 // older receiver sends a bare "OK", which simply means relative motion.
 let okLine = readLine(fp) ?? ""
-guard okLine.hasPrefix("OK") else { print("authentication failed (wrong token?)"); exit(1) }
+guard okLine.hasPrefix("OK") else {
+    fatal("Authentication failed", "The receiver rejected the token. Make sure both sides use the same --token.")
+}
 if absMotion && !okLine.contains("abs") {
     print("receiver has no absolute pointer device (--no-abs?), using relative motion")
     absMotion = false
 }
 print("connected to \(args[1])")
+
+// Filled in once the event tap is live; nil until the menu bar item is built.
+var menuBar: MenuBar?
 
 // MARK: - clipboard sync
 
@@ -199,18 +373,19 @@ DispatchQueue.global().async {
     exit(1)
 }
 
-if useClipboard {
-    let clipTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-        let pb = NSPasteboard.general
-        guard pb.changeCount != lastChange else { return }
-        lastChange = pb.changeCount
-        guard let s = pb.string(forType: .string), s != lastClip,
-              s.utf8.count < 500_000 else { return }
-        lastClip = s
-        send("C " + Data(s.utf8).base64EncodedString())
-    }
-    clipTimer.tolerance = 0.5  // lets macOS batch these wake-ups with other activity
+// Always scheduled, because the menu can turn sync on later. When it is off the
+// guard makes this a no-op, so there is no wakeup cost beyond the timer itself.
+let clipTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+    guard useClipboard else { return }
+    let pb = NSPasteboard.general
+    guard pb.changeCount != lastChange else { return }
+    lastChange = pb.changeCount
+    guard let s = pb.string(forType: .string), s != lastClip,
+          s.utf8.count < 500_000 else { return }
+    lastClip = s
+    send("C " + Data(s.utf8).base64EncodedString())
 }
+clipTimer.tolerance = 0.5  // lets macOS batch these wake-ups with other activity
 
 // MARK: - key maps (macOS virtual keycode -> Linux evdev code, US layout)
 
@@ -243,6 +418,14 @@ var remote = false          // true while the Linux machine has control
 var armed = true            // false right after returning, until the cursor leaves the edge
 var rx = 0.0, ry = 0.0      // true cursor position on the Linux screen, in Linux px
 var pin = CGPoint.zero      // where the Mac cursor is parked while Linux has control
+
+// Linux-side equivalent of `armed`. Right after crossing in, the cursor sits a
+// few pixels from the shared edge, so a small settle of the hand reads as "pushed
+// back out" and bounces control to the Mac. Require a deliberate move inward
+// before the return edge goes live.
+var remoteArmed = false
+var entryX = 0.0, entryY = 0.0
+var lastEdgeLog = Date.distantPast
 
 func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), hi) }
 
@@ -309,23 +492,30 @@ func enterRemote(x: Double, y: Double) {
     pin = CGPoint(x: bounds.midX, y: bounds.minY + 12)
     ignoreUntil = Date().addingTimeInterval(0.15)
     CGWarpMouseCursorPosition(pin)
-    CGAssociateMouseAndMouseCursorPosition(0)  // freeze the Mac cursor while Linux has control
+    let err = CGAssociateMouseAndMouseCursorPosition(0)  // freeze the Mac cursor
+    hidePointer()
+    logLine("-> Linux  associate(0)=\(err.rawValue) hides=\(cursorHides)")
     // enter a little inside the edge, so jitter doesn't count as "going back"
     rx = clamp(x, 20, W - 21)
     ry = clamp(y, 20, H - 21)
+    entryX = rx; entryY = ry
+    remoteArmed = false
     send("R")
     sendPos()
+    menuBar?.refresh()
     print("-> Linux")
 }
-
 func leaveRemote(to p: CGPoint?) {
     if debug { print("leaving: est=(\(Int(rx)),\(Int(ry)))") }
     flushMotion()
     remote = false
+    remoteArmed = false
     // move the Linux cursor off whatever it was resting on, then release keys
     send("P \(Int(clamp(parkX / W, 0, 1) * 32767)) \(Int(clamp(parkY / H, 0, 1) * 32767))")
     send("R")
     CGAssociateMouseAndMouseCursorPosition(1)
+    showPointer()
+    logLine("<- Mac  hides=\(cursorHides)")
     armed = false
     if let p = p {
         CGWarpMouseCursorPosition(p)
@@ -342,6 +532,7 @@ func leaveRemote(to p: CGPoint?) {
         }
     }
     print("<- Mac")
+    menuBar?.refresh()
 }
 
 // Mac cursor hit the configured edge while pushing outward?
@@ -350,6 +541,17 @@ func tryEnter(loc: CGPoint, dx: Double, dy: Double) -> Bool {
     let nearEdge = loc.x >= bounds.maxX - 1 || loc.x <= bounds.minX ||
                    loc.y <= bounds.minY || loc.y >= bounds.maxY - 1
     guard nearEdge else { armed = true; return false }
+    let atConfiguredEdge: Bool
+    switch edge {
+    case .right:  atConfiguredEdge = loc.x >= bounds.maxX - 1
+    case .left:   atConfiguredEdge = loc.x <= bounds.minX
+    case .top:    atConfiguredEdge = loc.y <= bounds.minY
+    case .bottom: atConfiguredEdge = loc.y >= bounds.maxY - 1
+    }
+    if atConfiguredEdge, Date().timeIntervalSince(lastEdgeLog) > 1 {
+        lastEdgeLog = Date()
+        logLine("edge: cursor at \(edge.rawValue) edge, armed=\(armed), d=(\(Int(dx)),\(Int(dy))) — switching=\(armed)")
+    }
     guard armed else { return false }   // just came back: wait until the cursor moves away
     let fx = clamp((loc.x - bounds.minX) / bounds.width, 0, 1)
     let fy = clamp((loc.y - bounds.minY) / bounds.height, 0, 1)
@@ -373,21 +575,32 @@ func remoteMove(dx: Double, dy: Double) {
     rx += sx
     ry += sy
     if debug { print("remote d=(\(sx),\(sy)) est=(\(Int(rx)),\(Int(ry))) of \(Int(W))x\(Int(H))") }
+    // Arm the return edge only after a deliberate move away from it.
+    if !remoteArmed {
+        let margin: Double = 30
+        switch edge {
+        case .right where rx > entryX + margin:  remoteArmed = true
+        case .left where rx < entryX - margin:   remoteArmed = true
+        case .top where ry < entryY - margin:    remoteArmed = true
+        case .bottom where ry > entryY + margin: remoteArmed = true
+        default: break
+        }
+    }
     let fx = clamp(rx / W, 0, 1), fy = clamp(ry / H, 0, 1)
     var back: CGPoint? = nil
     let m: Double = 10  // dead zone: a deliberate push past the edge is needed to return
     let k: Double = 4    // land just inside the edge, not 80pt into the screen
     switch edge {
-    case .right where rx < -m:
+    case .right where remoteArmed && rx < -m:
         back = CGPoint(x: bounds.maxX - k,
                        y: clamp(bounds.minY + fy * bounds.height, bounds.minY + k, bounds.maxY - k))
-    case .left where rx > W - 1 + m:
+    case .left where remoteArmed && rx > W - 1 + m:
         back = CGPoint(x: bounds.minX + k,
                        y: clamp(bounds.minY + fy * bounds.height, bounds.minY + k, bounds.maxY - k))
-    case .top where ry > H - 1 + m:
+    case .top where remoteArmed && ry > H - 1 + m:
         back = CGPoint(x: clamp(bounds.minX + fx * bounds.width, bounds.minX + k, bounds.maxX - k),
                        y: bounds.minY + k)
-    case .bottom where ry < -m:
+    case .bottom where remoteArmed && ry < -m:
         back = CGPoint(x: clamp(bounds.minX + fx * bounds.width, bounds.minX + k, bounds.maxX - k),
                        y: bounds.maxY - k)
     default: break
@@ -403,6 +616,158 @@ func remoteMove(dx: Double, dy: Double) {
     queueMotion(dx: sx, dy: sy)
 }
 
+// MARK: - menu bar
+
+/// Status item + menu. The menu is rebuilt every time it opens (see
+/// `menuNeedsUpdate`) so it always reflects live state, and the icon is
+/// refreshed immediately on a handoff so the menu bar shows who owns the pointer.
+final class MenuBar: NSObject, NSMenuDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menu = NSMenu()
+
+    /// True while the event tap is unavailable because the bundle has not been
+    /// granted Input Monitoring / Accessibility yet.
+    var needsPermission = false
+
+    override init() {
+        super.init()
+        menu.delegate = self
+        menu.autoenablesItems = false   // we set isEnabled explicitly on the info rows
+        item.menu = menu
+        item.button?.imagePosition = .imageOnly
+        refresh()
+    }
+
+    func refresh() {
+        guard let button = item.button else { return }
+        let image = NSImage(systemSymbolName: remote ? "cursorarrow.motionlines" : "cursorarrow",
+                            accessibilityDescription: "Glide")
+        image?.isTemplate = true
+        button.image = image
+        button.contentTintColor = needsPermission ? .systemOrange
+                               : remote ? .controlAccentColor : nil
+        button.toolTip = needsPermission
+            ? "Glide needs Input Monitoring and Accessibility permission — click to fix"
+            : remote
+            ? "Glide — Linux has the pointer (⌃⌥⌘L takes it back)"
+            : "Glide — this Mac has the pointer (⌃⌥⌘L sends it to Linux)"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        // First run (or after a rebuild changed the signature): the only useful
+        // things to offer are the two permission panes and a way out.
+        if needsPermission {
+            let warn = NSMenuItem(title: "Allow Glide in Privacy & Security",
+                                  action: nil, keyEquivalent: "")
+            warn.isEnabled = false
+            menu.addItem(warn)
+            menu.addItem(.separator())
+            add(to: menu, "Open Input Monitoring settings…", #selector(openInputMonitoring))
+            add(to: menu, "Open Accessibility settings…", #selector(openAccessibility))
+            menu.addItem(.separator())
+            add(to: menu, "Restart Glide", #selector(restart))
+            add(to: menu, "Quit Glide", #selector(quit))
+            return
+        }
+
+        let status = NSMenuItem(title: remote ? "Controlling Linux" : "Controlling this Mac",
+                                action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        menu.addItem(.separator())
+
+        add(to: menu, remote ? "Take pointer back to Mac" : "Send pointer to Linux",
+            #selector(toggleControl))
+
+        let speedItem = NSMenuItem(title: String(format: "Pointer speed %.2f×", speed),
+                                   action: nil, keyEquivalent: "")
+        let speedMenu = NSMenu()
+        speedMenu.autoenablesItems = false
+        add(to: speedMenu, "Faster", #selector(faster))
+        add(to: speedMenu, "Slower", #selector(slower))
+        add(to: speedMenu, "Reset to 0.50×", #selector(resetSpeed))
+        speedItem.submenu = speedMenu
+        menu.addItem(speedItem)
+
+        let clip = add(to: menu, "Sync clipboard", #selector(toggleClipboard))
+        clip.state = useClipboard ? .on : .off
+
+        menu.addItem(.separator())
+        let info = NSMenuItem(title: "Linux screen \(Int(W))×\(Int(H)) · edge \(edge.rawValue)",
+                              action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        menu.addItem(info)
+        menu.addItem(.separator())
+
+        add(to: menu, "Quit Glide", #selector(quit))
+    }
+
+    @discardableResult
+    private func add(to: NSMenu, _ title: String, _ action: Selector) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        mi.target = self
+        to.addItem(mi)
+        return mi
+    }
+
+    @objc private func toggleControl() {
+        if remote { leaveRemote(to: nil) } else { enterRemote(x: W / 2, y: H / 2) }
+        refresh()
+    }
+
+    @objc private func faster() { speed = clamp(speed + speedStep, 0.05, 8) }
+    @objc private func slower() { speed = clamp(speed - speedStep, 0.05, 8) }
+    @objc private func resetSpeed() { speed = 0.5 }
+
+    @objc private func toggleClipboard() {
+        useClipboard.toggle()
+        if useClipboard {
+            // Start from what is on the pasteboard now, so turning sync on does
+            // not immediately push an old clipboard to the other machine.
+            let pb = NSPasteboard.general
+            lastClip = pb.string(forType: .string) ?? ""
+            lastChange = pb.changeCount
+        }
+        refresh()
+    }
+
+    @objc private func openInputMonitoring() {
+        openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+    }
+
+    @objc private func openAccessibility() {
+        openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+    }
+
+    private func openSettings(_ s: String) {
+        if let url = URL(string: s) { NSWorkspace.shared.open(url) }
+    }
+
+    /// macOS often keeps reporting "not trusted" for a process that was already
+    /// running when the switch was flipped, so offer a clean relaunch.
+    @objc private func restart() {
+        if remote { send("R") }
+        drainSends()
+        restorePointer()
+        if Bundle.main.bundlePath.hasSuffix(".app") {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-n", Bundle.main.bundlePath]
+            try? p.run()
+        }
+        exit(0)
+    }
+
+    @objc private func quit() {
+        if remote { send("R") }
+        drainSends()          // let the R reach the wire before we exit
+        restorePointer()      // never leave the Mac cursor frozen
+        exit(0)
+    }
+}
+
 // MARK: - event tap
 
 var tap: CFMachPort?
@@ -411,15 +776,12 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
     let pass = Unmanaged.passUnretained(event)
 
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        // macOS disables a tap whose callback stalled, and it also re-associates
-        // the mouse when it does. Re-enable, and if Linux still owns the
-        // pointer, freeze it again so the Mac cursor stops drifting.
-        if debug { print("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabling") }
+        // macOS disables a tap whose callback stalled, and it re-associates the
+        // mouse when it does. Re-enable the tap and re-freeze the pointer, but do
+        // not warp: warping can re-associate again and start a feedback loop.
+        logLine("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabling")
         if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
-        if remote {
-            CGWarpMouseCursorPosition(pin)
-            CGAssociateMouseAndMouseCursorPosition(0)
-        }
+        if remote { CGAssociateMouseAndMouseCursorPosition(0) }
         return pass
     }
 
@@ -441,16 +803,16 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         }
         if remote {
             if dx != 0 || dy != 0 { remoteMove(dx: dx, dy: dy) }
-            if remote {
-                // Keep the Mac pointer parked. A warp can itself re-associate the
-                // cursor on some macOS versions, so freeze it again right after.
-                let l = event.location
-                if abs(l.x - pin.x) > 100 || abs(l.y - pin.y) > 100 {
-                    ignoreUntil = Date().addingTimeInterval(0.02)
-                    CGWarpMouseCursorPosition(pin)
-                    CGAssociateMouseAndMouseCursorPosition(0)
-                }
+            // Park the cursor from the event's own position. This is the part
+            // that actually held the pointer still: CGEvent(source: nil) reports
+            // the frozen disassociated position, so a watchdog based on it never
+            // sees the pointer move. The event location does reflect it.
+            let l = event.location
+            if abs(l.x - pin.x) > 1 || abs(l.y - pin.y) > 1 {
+                CGWarpMouseCursorPosition(pin)
+                CGAssociateMouseAndMouseCursorPosition(0)
             }
+            keepCursorHidden()
             return nil
         }
         // only plain moves start a crossing, never a drag in progress
@@ -530,32 +892,78 @@ let types: [CGEventType] = [
 ]
 let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
-tap = CGEvent.tapCreate(
-    tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-    eventsOfInterest: mask, callback: callback, userInfo: nil)
-
-guard let tap = tap else {
-    print("Could not create event tap. Grant Input Monitoring + Accessibility to this terminal app, then re-run.")
-    exit(1)
+func installTap() -> Bool {
+    if tap != nil { return true }
+    guard let t = CGEvent.tapCreate(
+        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+        eventsOfInterest: mask, callback: callback, userInfo: nil) else {
+        logLine("event tap refused (permission missing?)")
+        return false
+    }
+    tap = t
+    let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+    CGEvent.tapEnable(tap: t, enable: true)
+    logLine("event tap installed")
+    return true
 }
 
-let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-CGEvent.tapEnable(tap: tap, enable: true)
+// A fresh .app has its own TCC identity, so the tap is denied until the user
+// grants this bundle Input Monitoring and Accessibility. Accessibility trust is
+// queryable; Input Monitoring is not, so a refused tap also counts as "not
+// granted". Ask macOS for its prompt, keep the menu bar item alive, and retry:
+// exiting here would let a double-click fail with no visible reason at all.
+let trusted = AXIsProcessTrustedWithOptions(
+    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
 
-// Safety net. If anything re-associates the cursor while Linux owns it (a tap
-// timeout, another app, display wake), the Mac pointer starts drifting. Re-freeze
-// it within a fraction of a second instead of waiting for the next mouse event.
-let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
-    guard remote else { return }
-    let loc = CGEvent(source: nil)?.location ?? pin
-    if abs(loc.x - pin.x) > 2 || abs(loc.y - pin.y) > 2 {
-        if debug { print("watchdog: cursor drifted to (\(Int(loc.x)),\(Int(loc.y))), re-freezing") }
-        CGWarpMouseCursorPosition(pin)
-        CGAssociateMouseAndMouseCursorPosition(0)
+menuBar = MenuBar()
+menuBar?.needsPermission = !(trusted && installTap())
+
+if menuBar?.needsPermission == true {
+    print("waiting for Input Monitoring + Accessibility permission…")
+    _ = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { timer in
+        guard AXIsProcessTrusted(), installTap() else { return }
+        timer.invalidate()
+        menuBar?.needsPermission = false
+        menuBar?.refresh()
+        print("permission granted, event tap installed")
     }
 }
-pointerWatchdog.tolerance = 0.25
 
-print("Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative"). Push the cursor off that edge, or press Ctrl+Opt+Cmd+L. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc")
-CFRunLoopRun()
+// Safety net for the Mac pointer while Linux owns it. Disassociation is not
+// reliable enough to depend on: if it lapses the cursor follows the mouse across
+// the Mac, which can trigger Hot Corners and the Dock. So the cursor is hidden
+// (see hidePointer) AND pulled back to the parked spot, which is now invisible.
+var lastDriftLog = Date.distantPast
+var lastBeat = Date.distantPast
+let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+    guard remote else { return }
+    // Backstop: pull the pointer home unconditionally. The position API reports
+    // the frozen disassociated value, so a drift test against it is useless —
+    // just re-park on a timer as well as on every event.
+    CGWarpMouseCursorPosition(pin)
+    CGAssociateMouseAndMouseCursorPosition(0)
+    keepCursorHidden()
+}
+pointerWatchdog.tolerance = 0.05
+
+// Terminate cleanly on SIGTERM/SIGINT (pkill during an install, Ctrl-C from a
+// terminal, Activity Monitor). Without this the process dies while the cursor is
+// disassociated and the Mac pointer stays frozen — a bad way to find out a
+// rebuild replaced the app.
+var signalSources: [DispatchSourceSignal] = []
+for sig in [SIGTERM, SIGINT] {
+    signal(sig, SIG_IGN)
+    let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    src.setEventHandler {
+        if remote { send("R") }
+        drainSends()
+        restorePointer()
+        exit(0)
+    }
+    src.resume()
+    signalSources.append(src)
+}
+
+print("Glide is in the menu bar. Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative"). Menu icon or Ctrl+Opt+Cmd+L to switch. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc or the menu.")
+app.run()
