@@ -71,7 +71,7 @@ func loadConfig() -> [String: Any] {
 }
 
 /// False once the link is closed, either by the menu or by the peer hanging up.
-var linkOpen = true
+var linkOpen = false
 
 /// Device keys are stored per host, so switching machines does not leave a key
 /// from the wrong one in place.
@@ -280,18 +280,17 @@ let unacceleratedY = CGEventField(rawValue: 171)!
 
 // MARK: - networking
 
-func connectTo(host: String, port: String) -> Int32 {
+func connectTCP(host: String, port: String) -> Int32? {
     var hints = addrinfo()
     hints.ai_socktype = SOCK_STREAM
     var res: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(host, port, &hints, &res) == 0, let ai = res else {
-        fatal("Cannot find \(host)", "Check the host name or IP address, and that DNS/avahi can resolve it.")
-    }
+    guard getaddrinfo(host, port, &hints, &res) == 0, let ai = res else { return nil }
     defer { freeaddrinfo(res) }
     let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+    guard fd >= 0 else { return nil }
     guard connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 else {
-        fatal("Cannot connect to \(host):\(port)",
-              "Is receiver.py running on that machine, and is port \(port) reachable?")
+        close(fd)
+        return nil
     }
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -312,7 +311,7 @@ if args.contains("--scan") {
     exit(0)
 }
 
-let sock = connectTo(host: args[1], port: args[2])
+var sock: Int32 = -1
 
 // The app normally runs from Finder, where stdout goes nowhere. Keep a small log
 // so a "why did the pointer do that" question can actually be answered.
@@ -405,11 +404,13 @@ func send(_ s: String) {
     }
 }
 
-// Blocking variant, used before the read loop starts (handshake).
-func sendSync(_ s: String) {
+// Blocking variant, used during the handshake.
+@discardableResult
+func sendSync(_ s: String) -> Bool {
+    guard sock >= 0 else { return false }
     let bytes = Array((s + "\n").utf8)
     let n = bytes.withUnsafeBytes { write(sock, $0.baseAddress, bytes.count) }
-    if n < 0 { print("connection lost"); restorePointer(); exit(1) }
+    return n >= 0
 }
 
 // MARK: - udp motion channel
@@ -485,90 +486,120 @@ func readLine(_ fp: UnsafeMutablePointer<FILE>) -> String? {
     return String(cString: lineBuf).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-// challenge-response: the token itself never crosses the wire
-guard let fp = fdopen(sock, "r") else { fatal("Socket error", "fdopen failed on the connected socket.") }
-guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
-    fatal("No challenge from the receiver",
-          "That host answered, but not with the Glide v2 handshake. Is receiver.py v2 running there?")
-}
-// "CHALLENGE <nonce>" is the legacy shared-token form. The paired form adds a
-// mode: "CHALLENGE <nonce> pair" for the one-time code, "key" afterwards.
-let chParts = challenge.split(separator: " ")
-let nonce = String(chParts[1])
-let authMode = chParts.count > 2 ? String(chParts[2]) : "token"
-
-func authResponse(_ secret: String) -> String {
-    let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
-                                              using: SymmetricKey(data: Data(secret.utf8)))
-    return mac.map { String(format: "%02x", $0) }.joined()
-}
-
 func randomHex(_ bytes: Int) -> String {
     var out = ""
     for _ in 0..<bytes { out += String(format: "%02x", UInt8.random(in: 0...255)) }
     return out
 }
 
-let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-var cfgKey = storedKeys()[args[1]] ?? ""
-
-if authMode == "token" {
-    sendSync("AUTH " + authResponse(args[3]))
-} else if authMode == "key" {
-    guard !cfgKey.isEmpty else {
-        fatal("Not paired with this machine",
-              "It is using device pairing, and this Mac has no stored key. Run once with the 6-digit code shown by receiver.py: --code 123456")
+/// Connects and authenticates. Returns false instead of exiting, so a failed or
+/// declined connection just leaves Glide running disconnected for the menu.
+func establish(promptForCode: Bool) -> Bool {
+    guard let fd = connectTCP(host: args[1], port: args[2]) else {
+        logLine("cannot reach \(args[1]):\(args[2])")
+        return false
     }
-    sendSync("AUTH " + authResponse(cfgKey))
-} else {
-    // Pairing: the code is shown on the Linux machine. --code skips the dialog.
-    let given = opt("--code", "")
-    let code = given.isEmpty ? (askForPairingCode() ?? "") : given
-    guard !code.isEmpty else { fatal("Pairing cancelled", "No pairing code was entered.") }
-    sendSync("AUTH " + authResponse(code))
-    let paired = readLine(fp) ?? ""
-    guard paired == "PAIRED" else {
-        fatal("Pairing failed", "The pairing code was not accepted. Codes are one-time and expire; restart receiver.py for a fresh one.")
+    sock = fd
+    guard let fp = fdopen(fd, "r") else {
+        close(fd); sock = -1
+        logLine("fdopen failed")
+        return false
     }
-    cfgKey = randomHex(32)
-    sendSync("KEY \(cfgKey) \(deviceName)")
-    saveConfig(host: args[1], port: args[2], token: args[3],
-               options: Array(args.dropFirst(4)).filter { $0 != "--save" && $0 != "--code" },
-               key: cfgKey)
-    logLine("paired with \(args[1]) as \(deviceName)")
-}
+    func abort(_ why: String) -> Bool {
+        logLine(why)
+        fclose(fp)
+        sock = -1
+        return false
+    }
+    guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
+        return abort("\(args[1]) did not answer with a Glide handshake")
+    }
+    let chParts = challenge.split(separator: " ")
+    guard chParts.count >= 2 else { return abort("malformed challenge") }
+    let nonce = String(chParts[1])
+    let authMode = chParts.count > 2 ? String(chParts[2]) : "token"
 
-// The receiver appends its pointer capability to OK ("OK abs" / "OK rel"); an
-// older receiver sends a bare "OK", which simply means relative motion.
-let okLine = readLine(fp) ?? ""
-guard okLine.hasPrefix("OK") else {
-    fatal("Authentication failed", "The receiver rejected this device. If it was re-paired or reset, pair again with --code.")
-}
-let receiverHasAbs = okLine.split(separator: " ").contains("abs")
-if okLine.contains("udp=") { seqP = true }
-if absMotion && !receiverHasAbs {
-    print("receiver has no absolute pointer device (--no-abs?), using relative motion")
-    absMotion = false
-}
+    func authResponse(_ secret: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
+                                                  using: SymmetricKey(data: Data(secret.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+    let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+    var cfgKey = storedKeys()[args[1]] ?? ""
 
-if useUDP {
-    if !receiverHasAbs {
-        print("--udp needs the absolute pointer device (do not use --no-abs); staying on tcp")
-        useUDP = false
-    } else if let (port, tok) = udpEndpoint(in: okLine) {
-        seqP = true
-        udpSock = connectUDP(host: args[1], port: port)
-        if udpSock >= 0 {
-            udpToken = tok
-            logLine("motion: udp \(args[1]):\(port)")
-        } else {
-            print("cannot reach udp port \(port); staying on tcp")
+    switch authMode {
+    case "token":
+        guard sendSync("AUTH " + authResponse(args[3])) else { return abort("send failed") }
+    case "key":
+        guard !cfgKey.isEmpty else {
+            return abort("\(args[1]) wants a paired device and this Mac has no key; choose it from the menu to pair")
         }
-    } else {
-        print("receiver offers no udp channel; staying on tcp")
+        guard sendSync("AUTH " + authResponse(cfgKey)) else { return abort("send failed") }
+    default:
+        // Pairing needs a human. At launch we refuse rather than interrupt with
+        // a dialog before a machine has even been chosen.
+        let given = opt("--code", "")
+        guard promptForCode || !given.isEmpty else {
+            return abort("\(args[1]) needs pairing; choose it from the Linux machine menu")
+        }
+        let code = given.isEmpty ? (askForPairingCode() ?? "") : given
+        guard !code.isEmpty else { return abort("pairing cancelled") }
+        guard sendSync("AUTH " + authResponse(code)) else { return abort("send failed") }
+        let paired = readLine(fp) ?? ""
+        guard paired == "PAIRED" else {
+            return abort("pairing code rejected (codes are one-time and expire)")
+        }
+        cfgKey = randomHex(32)
+        guard sendSync("KEY \(cfgKey) \(deviceName)") else { return abort("send failed") }
+        saveConfig(host: args[1], port: args[2], token: args[3],
+                   options: Array(args.dropFirst(4)).filter { $0 != "--save" && $0 != "--code" },
+                   key: cfgKey)
+        logLine("paired with \(args[1]) as \(deviceName)")
     }
+
+    let okLine = readLine(fp) ?? ""
+    guard okLine.hasPrefix("OK") else { return abort("authentication failed") }
+    let receiverHasAbs = okLine.split(separator: " ").contains("abs")
+    if okLine.contains("udp=") { seqP = true }
+    if absMotion && !receiverHasAbs {
+        logLine("receiver has no absolute pointer device; using relative motion")
+        absMotion = false
+    }
+    if useUDP {
+        if !receiverHasAbs {
+            logLine("--udp needs the absolute pointer device; staying on tcp")
+            useUDP = false
+        } else if let (port, tok) = udpEndpoint(in: okLine) {
+            seqP = true
+            udpSock = connectUDP(host: args[1], port: port)
+            if udpSock >= 0 {
+                udpToken = tok
+                logLine("motion: udp \(args[1]):\(port)")
+            } else {
+                logLine("cannot reach udp port \(port); staying on tcp")
+            }
+        } else {
+            logLine("receiver offers no udp channel; staying on tcp")
+        }
+    }
+
+    linkOpen = true
+    logLine("connected to \(args[1])")
+    DispatchQueue.global().async {
+        while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
+        DispatchQueue.main.async { linkLost() }
+    }
+    return true
 }
-print("connected to \(args[1])")
+
+// Launch connects only when it can do so without asking. A receiver that wants a
+// pairing code is left for the menu, so no dialog appears before a machine has
+// been chosen.
+let pairNowFlag = (loadConfig()["pairNow"] as? Bool) ?? false
+if pairNowFlag { patchConfig { $0["pairNow"] = false } }
+if !args.contains("--choose") {
+    _ = establish(promptForCode: pairNowFlag || !opt("--code", "").isEmpty)
+}
 
 // Filled in once the event tap is live; nil until the menu bar item is built.
 var menuBar: MenuBar?
@@ -590,11 +621,6 @@ func handleIncoming(_ line: String) {
         pb.setString(s, forType: .string)
         lastChange = pb.changeCount
     }
-}
-
-DispatchQueue.global().async {
-    while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
-    DispatchQueue.main.async { linkLost() }
 }
 
 /// The peer closed the connection (or we did). Hand the pointer back and keep
@@ -1248,6 +1274,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         saveConfig(host: host, port: args[2],
                    token: sameHost ? (stringField(loadConfig()["token"]) ?? "") : "",
                    options: persistedOptions())
+        patchConfig { $0["pairNow"] = true }   // choosing it is consent to pair
         restart()
     }
 
