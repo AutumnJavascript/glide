@@ -120,6 +120,10 @@ ABS_X, ABS_Y = 0, 1
 ABS_MAX = 32767
 BTN_CODES = (0x110, 0x111, 0x112)  # left, right, middle
 MAX_CLIP = 500_000  # bytes
+# Largest valid wire line is "C " + base64(500,000 bytes) = 666,670 bytes
+# (before the newline). Allow headroom, but cap an unterminated line so a
+# lost or hostile peer that never sends '\n' cannot grow memory without bound.
+MAX_LINE = 1 << 20  # bytes
 
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
@@ -1043,18 +1047,48 @@ def handle_client(conn, out, clip, token, pairing):
         # the buffer), so an isolated key is still replayed immediately. Each
         # chunk is processed in one pass: absolute positions coalesce and the
         # uinput reports are written per contiguous device run.
-        pending = b""
+        #
+        # Reassembly is O(n): once a partial line is pending it is kept in a
+        # bytearray, each read scans only the newly read chunk for '\n', and
+        # the buffer is only copied/split when a line actually completes.
+        pending = bytearray()
         while True:
             chunk = f.read1(16384)
             if not chunk:
                 break
-            data = pending + chunk
+            if not pending:
+                lines = chunk.split(b"\n")
+                tail = lines.pop()
+                if lines:
+                    handle_lines(out, clip, lines, motion)
+                if tail:
+                    if len(tail) > MAX_LINE:
+                        print("line too long, dropping connection")
+                        return
+                    pending.extend(tail)
+                continue
+            start = len(pending)
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                if start + len(chunk) > MAX_LINE:
+                    print("line too long, dropping connection")
+                    return
+                pending.extend(chunk)
+                continue
+            if start + nl > MAX_LINE:
+                print("line too long, dropping connection")
+                return
+            pending.extend(chunk)
+            data = bytes(pending)
             lines = data.split(b"\n")
-            pending = lines.pop()
+            tail = lines.pop()
+            pending.clear()
+            if tail:
+                pending.extend(tail)
             if lines:
                 handle_lines(out, clip, lines, motion)
         if pending:
-            handle_lines(out, clip, [pending], motion)
+            handle_lines(out, clip, [bytes(pending)], motion)
     except OSError:
         pass
     finally:
