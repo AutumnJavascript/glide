@@ -882,6 +882,25 @@ def hmac_hex(secret, nonce):
     return _sha256(opad + _sha256(ipad + nonce.encode())).hex()
 
 
+# Pure-Python HMAC costs ~0.9 ms per key, which is fine for the usual one or
+# two paired devices and keeps hashlib/OpenSSL (lazy import below, ~5 ms and
+# several MB RSS) out of normal startup. A large paired-device set makes scanning
+# all keys in pure Python cost tens to thousands of ms per handshake; from
+# this many devices on, lazily load hashlib/hmac once and use native SHA-256.
+_FAST_HMAC_MIN_DEVICES = 8
+_native_hmac = None
+
+
+def _native_hmac_modules():
+    global _native_hmac
+    mods = _native_hmac
+    if mods is None:
+        import hashlib
+        import hmac
+        mods = _native_hmac = (hashlib, hmac)
+    return mods
+
+
 class Pairing:
     """Device pairing.
 
@@ -947,20 +966,41 @@ class Pairing:
         return bool(self.code) and time.time() < self.expires
 
     def verify(self, nonce, response):
+        if len(self.devices) < _FAST_HMAC_MIN_DEVICES:
+            # Small paired-device sets keep the original lean pure-Python path.
+            if self.code_valid():
+                candidates = [self.code]
+                # Also accept the code typed without a leading zero, for codes left
+                # over from an older version that could generate one.
+                try:
+                    if len(self.code) == 6 and self.code.startswith("0"):
+                        candidates.append(str(int(self.code)))
+                except ValueError:
+                    pass
+                for cand in candidates:
+                    if _compare_digest(response, hmac_hex(cand, nonce)):
+                        return "pair"
+            for key in self.devices.values():
+                if _compare_digest(response, hmac_hex(key, nonce)):
+                    return "key"
+            return None
+        hashlib, hmac = _native_hmac_modules()
+        nonce_b = nonce.encode()
+        response_b = response.encode("utf-8")
         if self.code_valid():
             candidates = [self.code]
-            # Also accept the code typed without a leading zero, for codes left
-            # over from an older version that could generate one.
             try:
                 if len(self.code) == 6 and self.code.startswith("0"):
                     candidates.append(str(int(self.code)))
             except ValueError:
                 pass
             for cand in candidates:
-                if _compare_digest(response, hmac_hex(cand, nonce)):
+                expected = hmac.new(cand.encode(), nonce_b, hashlib.sha256).hexdigest()
+                if hmac.compare_digest(response_b, expected.encode("ascii")):
                     return "pair"
         for key in self.devices.values():
-            if _compare_digest(response, hmac_hex(key, nonce)):
+            expected = hmac.new(key.encode(), nonce_b, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(response_b, expected.encode("ascii")):
                 return "key"
         return None
 
