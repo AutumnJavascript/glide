@@ -120,6 +120,7 @@ ABS_X, ABS_Y = 0, 1
 ABS_MAX = 32767
 BTN_CODES = (0x110, 0x111, 0x112)  # left, right, middle
 MAX_CLIP = 500_000  # bytes
+MAX_CLIP_B64 = 4 * ((MAX_CLIP + 2) // 3)  # base64 chars for MAX_CLIP bytes
 
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
@@ -425,11 +426,19 @@ def _which(cmd):
 
 
 class Clipboard:
-    """Text clipboard via wl-clipboard (wl-copy / wl-paste)."""
+    """Text clipboard via wl-clipboard (wl-copy / wl-paste).
+
+    The incoming worker and the outgoing --watch thread touch ``last`` from
+    different threads.  Keep the check-and-set atomic so an incoming wl-copy
+    is recorded before it runs (no echo) and the resulting local change is not
+    mistaken for a new local copy while it is still being applied.
+    """
 
     def __init__(self, enabled):
         self.enabled = bool(enabled and _which("wl-copy") and _which("wl-paste"))
         self.last = None
+        self._lock = threading.Lock()
+        self._applying = None
 
     def get(self):
         import subprocess
@@ -441,14 +450,250 @@ class Clipboard:
         except (subprocess.SubprocessError, UnicodeDecodeError, OSError):
             return None
 
-    def set(self, text):
+    def seed(self, text):
+        with self._lock:
+            self.last = text
+            self._applying = None
+
+    def claim_outgoing(self, text):
+        """Atomically record a local clipboard change for sending, or reject it
+        if it is our own incoming text (including a pending wl-copy event)."""
+        with self._lock:
+            if text == self.last or text == self._applying:
+                return False
+            self.last = text
+            return True
+
+    def _copy(self, text):
         import subprocess
-        self.last = text
         try:
             subprocess.run(["wl-copy"], input=text.encode(), timeout=5,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (subprocess.SubprocessError, OSError):
             pass
+
+    def set(self, text):
+        with self._lock:
+            self.last = text
+            self._applying = text
+        try:
+            self._copy(text)
+        finally:
+            with self._lock:
+                if self._applying == text:
+                    self.last = text
+                    self._applying = None
+
+    def apply_remote(self, text):
+        with self._lock:
+            if text == self.last or text == self._applying:
+                return
+            self.last = text
+            self._applying = text
+        try:
+            self._copy(text)
+        finally:
+            with self._lock:
+                if self._applying == text:
+                    # wl-copy overwrites the selection; remember that even if
+                    # a local copy raced with us, so its watcher event is not
+                    # echoed back to the sender.
+                    self.last = text
+                    self._applying = None
+
+
+def _clip_seed_last(clip, text):
+    seed = getattr(clip, "seed", None)
+    if seed is not None:
+        seed(text)
+    else:
+        clip.last = text
+
+
+def _clip_claim_outgoing(clip, text):
+    claim = getattr(clip, "claim_outgoing", None)
+    if claim is not None:
+        return claim(text)
+    if text == getattr(clip, "last", None):
+        return False
+    clip.last = text
+    return True
+
+
+def _clip_apply_remote(clip, text):
+    apply_remote = getattr(clip, "apply_remote", None)
+    if apply_remote is not None:
+        apply_remote(text)
+        return
+    if text == getattr(clip, "last", None):
+        return
+    try:
+        clip.last = text
+    except Exception:
+        pass
+    clip.set(text)
+
+
+class IncomingClipboard:
+    """Applies received C payloads off the TCP reader and motion lock.
+
+    The reader only enqueues the raw base64 payload.  A daemon worker decodes
+    it, enforces the 500,000-byte UTF-8 cap and calls clip.set() in arrival
+    order, so a slow or wedged wl-copy cannot stall pointer/keyboard input.
+    Pending work is bounded by item count and bytes; when full the oldest
+    pending payload is dropped, keeping the newest update and arrival order of
+    everything retained (memory stays bounded regardless of send rate).
+    """
+
+    MAX_PENDING_ITEMS = 64
+    MAX_PENDING_BYTES = 1_000_000
+
+    def __init__(self, clip):
+        self.clip = clip
+        self._cond = threading.Condition()
+        self._pending = []
+        self._pending_bytes = 0
+        self._closed = False
+        self._thread = None
+
+    def _enqueue(self, item):
+        n = len(item)
+        if n == 0 or n > MAX_CLIP_B64 + 64:
+            return
+        with self._cond:
+            if self._closed:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="glide-clip-in", daemon=True)
+                self._thread.start()
+            while self._pending and (
+                len(self._pending) >= self.MAX_PENDING_ITEMS
+                or self._pending_bytes + n > self.MAX_PENDING_BYTES
+            ):
+                old = self._pending.pop(0)
+                self._pending_bytes -= len(old)
+            self._pending.append(item)
+            self._pending_bytes += n
+            self._cond.notify()
+
+    def submit_line(self, line):
+        """Enqueue one raw C line (already bytes from the socket reader)."""
+        if isinstance(line, str):
+            line = line.encode("utf-8", "replace")
+        if not isinstance(line, (bytes, bytearray)):
+            return
+        self._enqueue(line)
+
+    def submit(self, payload):
+        """Convenience for a bare base64 payload (used by handle_line/tests)."""
+        if isinstance(payload, str):
+            payload = payload.encode("ascii", "ignore")
+        if not isinstance(payload, (bytes, bytearray)):
+            return
+        self._enqueue(b"C " + bytes(payload))
+
+    def close(self):
+        """Cancel queued updates without waiting for an in-flight wl-copy."""
+        with self._cond:
+            self._closed = True
+            self._pending.clear()
+            self._pending_bytes = 0
+            self._cond.notify_all()
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._pending and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                payload = self._pending.pop(0)
+                self._pending_bytes -= len(payload)
+            self._apply(payload)
+
+    def _apply(self, line):
+        if isinstance(line, str):
+            line = line.encode("utf-8", "replace")
+        s = line.lstrip()
+        # Canonical "C <base64>" (extra embedded whitespace is rejected by
+        # strict base64 validation below).  Avoid line.split()'s large copy.
+        if len(s) < 2 or s[0] != 67 or s[1] > 32:
+            return
+        payload = s[1:].strip()
+        if not payload or len(payload) > MAX_CLIP_B64 or len(payload) % 4:
+            return
+        if b"=" in payload[:-4]:
+            return
+        # Decode in chunks and yield the GIL between them: a 500 KB payload is
+        # otherwise a ~4 ms uninterruptible C call that would still add tail
+        # latency to the UDP motion thread.
+        raw = bytearray()
+        step = 16384
+        n = len(payload)
+        for off in range(0, n, step):
+            part = payload[off:off + step]
+            try:
+                chunk = base64.b64decode(part, validate=True)
+            except (ValueError, TypeError):
+                return
+            if len(raw) + len(chunk) > MAX_CLIP:
+                return
+            raw += chunk
+            if off + step < n:
+                time.sleep(0.0002)
+        if not raw:
+            return
+        try:
+            text = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        if not text:
+            return
+        try:
+            _clip_apply_remote(self.clip, text)
+        except Exception:
+            pass
+
+
+_SLOT_CLIP_SINKS = {}
+_SLOT_CLIP_SINKS_LOCK = threading.Lock()
+
+
+def _default_clip_sink(clip):
+    sink = getattr(clip, "_glide_clip_sink", None)
+    if sink is not None:
+        return sink
+    with _SLOT_CLIP_SINKS_LOCK:
+        sink = getattr(clip, "_glide_clip_sink", None)
+        if sink is None:
+            try:
+                sink = _SLOT_CLIP_SINKS.get(id(clip))
+            except TypeError:
+                sink = None
+        if sink is None:
+            sink = IncomingClipboard(clip)
+            try:
+                clip._glide_clip_sink = sink
+            except (AttributeError, TypeError):
+                _SLOT_CLIP_SINKS[id(clip)] = sink
+        return sink
+
+
+def _submit_incoming(clip, payload, sink=None):
+    if clip is None or not clip.enabled:
+        return
+    if sink is None:
+        sink = _default_clip_sink(clip)
+    sink.submit(payload)
+
+
+def _submit_incoming_line(clip, line, sink=None):
+    if clip is None or not clip.enabled:
+        return
+    if sink is None:
+        sink = _default_clip_sink(clip)
+    sink.submit_line(line)
 
 
 class MotionState:
@@ -533,7 +778,7 @@ def udp_motion_loop(udp, udp_token, peer_ip, out, motion, stop):
         last_rx = time.monotonic_ns()
 
 
-def handle_line(out, clip, line, motion=None):
+def handle_line(out, clip, line, motion=None, clip_sink=None, clip_out=None):
     # Bytes on the live path (handle_client reads makefile("rb")); str kept
     # working for callers/tests that invoke handle_line directly.
     if type(line) is str:
@@ -569,12 +814,13 @@ def handle_line(out, clip, line, motion=None):
     elif c == 67:                    # C <base64>
         parts = line.split()
         if len(parts) == 2 and clip is not None and clip.enabled:
-            text = base64.b64decode(parts[1]).decode("utf-8")
-            if len(text.encode()) <= MAX_CLIP and text != clip.last:
-                clip.set(text)
+            if clip_out is not None:
+                clip_out.append(line)
+            else:
+                _submit_incoming(clip, parts[1], clip_sink)
 
 
-def handle_lines(out, clip, lines, motion):
+def handle_lines(out, clip, lines, motion, clip_sink=None):
     """Process one socket read's complete lines, non-dry.
 
     Consecutive absolute positions within a read are idempotent (only the
@@ -587,10 +833,11 @@ def handle_lines(out, clip, lines, motion):
         for line in lines:
             if line:
                 try:
-                    handle_line(out, clip, line, motion)
+                    handle_line(out, clip, line, motion, clip_sink)
                 except (ValueError, IndexError):
                     pass
         return
+    pending_clips = []
     with motion.lock:
         out.begin_batch()
         runs = out._batch
@@ -729,13 +976,14 @@ def handle_lines(out, clip, lines, motion):
                         cur_buf = out._b_buf
                     elif c == 67:            # C
                         if clip is not None and clip.enabled:
-                            p = line.split()
-                            if len(p) == 2:
-                                text = base64.b64decode(p[1]).decode("utf-8")
-                                if len(text.encode()) <= MAX_CLIP and text != clip.last:
-                                    clip.set(text)
+                            # Queue the raw line and parse/decode/set it in the
+                            # worker after motion.lock is released: clipboard
+                            # work is independent of input ordering and must
+                            # never stall UDP/TCP motion.
+                            pending_clips.append(line)
                     elif c <= 32:            # leading whitespace / blank
-                        handle_line(out, clip, line, motion)
+                        handle_line(out, clip, line, motion, clip_sink,
+                                    pending_clips)
                         cur_dev = out._b_dev
                         cur_buf = out._b_buf
                 except (ValueError, IndexError):
@@ -749,13 +997,15 @@ def handle_lines(out, clip, lines, motion):
         finally:
             motion.seq = last_seq
             out.end_batch()
+    if pending_clips:
+        for line in pending_clips:
+            _submit_incoming_line(clip, line, clip_sink)
 
 
 def poll_clipboard(clip, send_line, stop):
     while not stop.wait(0.7):
         text = clip.get()
-        if text and text != clip.last and len(text.encode()) <= MAX_CLIP:
-            clip.last = text
+        if text and len(text.encode()) <= MAX_CLIP and _clip_claim_outgoing(clip, text):
             try:
                 send_line("C " + base64.b64encode(text.encode()).decode())
             except OSError:
@@ -784,8 +1034,7 @@ def watch_clipboard(clip, send_line, stop):
             text = base64.b64decode(line.strip()).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             continue  # empty or non-text clipboard (e.g. an image)
-        if text and text != clip.last and len(text.encode()) <= MAX_CLIP:
-            clip.last = text
+        if text and len(text.encode()) <= MAX_CLIP and _clip_claim_outgoing(clip, text):
             try:
                 send_line("C " + base64.b64encode(text.encode()).decode())
             except OSError:
@@ -1034,8 +1283,10 @@ def handle_client(conn, out, clip, token, pairing):
                      args=(udp, udp_token, peer_ip, out, motion, stop),
                      daemon=True).start()
 
+    clip_sink = None
     if clip.enabled:
-        clip.last = clip.get()  # don't push whatever was already copied
+        _clip_seed_last(clip, clip.get())  # don't push whatever was already copied
+        clip_sink = IncomingClipboard(clip)
         threading.Thread(target=watch_clipboard, args=(clip, send_line, stop),
                          daemon=True).start()
     try:
@@ -1052,13 +1303,15 @@ def handle_client(conn, out, clip, token, pairing):
             lines = data.split(b"\n")
             pending = lines.pop()
             if lines:
-                handle_lines(out, clip, lines, motion)
+                handle_lines(out, clip, lines, motion, clip_sink)
         if pending:
-            handle_lines(out, clip, [pending], motion)
+            handle_lines(out, clip, [pending], motion, clip_sink)
     except OSError:
         pass
     finally:
         stop.set()
+        if clip_sink is not None:
+            clip_sink.close()  # drop queued clipboard work; never join wl-copy
         udp.close()
         out.release_all()  # never leave a key stuck down
 
