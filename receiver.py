@@ -593,13 +593,24 @@ def handle_lines(out, clip, lines, motion):
         return
     with motion.lock:
         out.begin_batch()
+        runs = out._batch
+        cur_dev = None
+        cur_buf = None
+        main = out.main
+        position = out.position
+        release = out.release_all
+        key_reports = out._key_reports
+        scroll_reports = out._scroll_reports
+        rel_cache = out._rel_cache
+        pressed = out.pressed
+        key_get = key_reports.get
+        scroll_get = scroll_reports.get
+        pressed_add = pressed.add
+        pressed_discard = pressed.discard
+        ev_pack = EV_FMT.pack
+        syn = _SYN_EVENT
         last_seq = motion.seq
         try:
-            position = out.position
-            move = out.move
-            key = out.key
-            scroll = out.scroll
-            release = out.release_all
             pending_line = None
             for line in lines:
                 if not line:
@@ -626,21 +637,96 @@ def handle_lines(out, clip, lines, motion):
                         position(int(q[-2]), int(q[-1]))
                     except (ValueError, IndexError):
                         pass
+                    cur_dev = out._b_dev
+                    cur_buf = out._b_buf
                 try:
                     if c == 77:              # M
                         p = line.split()
                         if len(p) == 3:
-                            move(int(p[1]), int(p[2]))
+                            dx = int(p[1])
+                            dy = int(p[2])
+                            if dx or dy:
+                                report = None
+                                if -20 <= dx <= 20 and -20 <= dy <= 20:
+                                    ix = (dx + 20) * 41 + (dy + 20)
+                                    report = rel_cache[ix]
+                                if report is None:
+                                    if dx:
+                                        if dy:
+                                            report = (ev_pack(0, 0, EV_REL, REL_X, dx)
+                                                      + ev_pack(0, 0, EV_REL, REL_Y, dy) + syn)
+                                        else:
+                                            report = ev_pack(0, 0, EV_REL, REL_X, dx) + syn
+                                    else:
+                                        report = ev_pack(0, 0, EV_REL, REL_Y, dy) + syn
+                                    if -20 <= dx <= 20 and -20 <= dy <= 20:
+                                        rel_cache[ix] = report
+                                if cur_dev is main:
+                                    cur_buf.append(report)
+                                else:
+                                    cur_buf = [report]
+                                    cur_dev = main
+                                    out._b_dev = main
+                                    out._b_buf = cur_buf
+                                    runs.append(main)
+                                    runs.append(cur_buf)
                     elif c == 75:            # K
                         p = line.split()
                         if len(p) == 3:
-                            key(int(p[1]), int(p[2]))
+                            code = int(p[1])
+                            val = int(p[2])
+                            ck = (code << 1) | (1 if val else 0)
+                            report = key_get(ck)
+                            if report is None:
+                                report = ev_pack(0, 0, EV_KEY, code, val) + syn
+                                if len(key_reports) < 1024:
+                                    key_reports[ck] = report
+                            if cur_dev is main:
+                                cur_buf.append(report)
+                            else:
+                                cur_buf = [report]
+                                cur_dev = main
+                                out._b_dev = main
+                                out._b_buf = cur_buf
+                                runs.append(main)
+                                runs.append(cur_buf)
+                            if val:
+                                pressed_add(code)
+                            else:
+                                pressed_discard(code)
                     elif c == 83:            # S
                         p = line.split()
                         if len(p) == 3:
-                            scroll(int(p[1]), int(p[2]))
+                            h = int(p[1])
+                            v = int(p[2])
+                            kv = (h, v)
+                            report = scroll_get(kv)
+                            if report is None:
+                                if v:
+                                    if h:
+                                        report = (ev_pack(0, 0, EV_REL, REL_WHEEL, v)
+                                                  + ev_pack(0, 0, EV_REL, REL_HWHEEL, h) + syn)
+                                    else:
+                                        report = ev_pack(0, 0, EV_REL, REL_WHEEL, v) + syn
+                                elif h:
+                                    report = ev_pack(0, 0, EV_REL, REL_HWHEEL, h) + syn
+                                else:
+                                    report = syn
+                                if len(scroll_reports) < 1024:
+                                    scroll_reports[kv] = report
+                            if cur_dev is main:
+                                cur_buf.append(report)
+                            else:
+                                cur_buf = [report]
+                                cur_dev = main
+                                out._b_dev = main
+                                out._b_buf = cur_buf
+                                runs.append(main)
+                                runs.append(cur_buf)
                     elif c == 82:            # R
                         release()
+                        cur_dev = out._b_dev
+                        cur_buf = out._b_buf
                     elif c == 67:            # C
                         if clip is not None and clip.enabled:
                             p = line.split()
@@ -650,6 +736,8 @@ def handle_lines(out, clip, lines, motion):
                                     clip.set(text)
                     elif c <= 32:            # leading whitespace / blank
                         handle_line(out, clip, line, motion)
+                        cur_dev = out._b_dev
+                        cur_buf = out._b_buf
                 except (ValueError, IndexError):
                     pass
             if pending_line is not None:
