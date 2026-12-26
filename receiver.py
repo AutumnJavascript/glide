@@ -103,19 +103,13 @@ WIRE PROTOCOL (one text line per message on the TCP stream)
 Motion may also arrive as UDP datagrams, "<8s token><u32 seq><i32 x><i32 y>"
 big-endian, carrying the same absolute position and sequence as P.
 """
-import argparse
 import base64
 import signal
 import fcntl
-import hashlib
-import hmac
 import json
 import os
-import secrets
-import shutil
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -135,6 +129,16 @@ UI_DEV_SETUP = 0x405C5503
 UI_ABS_SETUP = 0x401C5504
 UI_DEV_CREATE = 0x5501
 UI_DEV_DESTROY = 0x5502
+
+# Native struct input_event: timeval(16) + type(2) + code(2) + value(4).
+# Reports are built into reusable buffers and sent as one write per contiguous
+# run of events for a device, which is the difference between one syscall per
+# event and one per key/axis (and zero struct allocations in the hot path).
+EV_FMT = struct.Struct("llHHi")
+EV_SIZE = EV_FMT.size
+I32 = struct.Struct("=i")
+_SYN_EVENT = EV_FMT.pack(0, 0, EV_SYN, 0, 0)
+MAX_BATCH = 8192  # bytes per uinput write; enough to amortise the syscall
 
 
 class UInputDevice:
@@ -177,20 +181,37 @@ class UInputDevice:
         # /dev/uinput is opened non-blocking. If the kernel queue is momentarily
         # full os.write raises EAGAIN and the event is silently lost, which the
         # user sees as a cursor stutter. Retry a little instead of dropping it.
+        mv = memoryview(data)
+        total = len(mv)
+        fd = self.fd
         with self.lock:
-            for _ in range(50):
+            off = 0
+            retries = 0
+            while off < total:
+                chunk = mv if off == 0 else mv[off:]
                 try:
-                    os.write(self.fd, data)
-                    return
+                    n = os.write(fd, chunk)
                 except BlockingIOError:
+                    retries += 1
+                    if retries > 50:
+                        os.write(fd, chunk)  # last attempt: let a real error surface
+                        return
                     time.sleep(0.0002)
-            os.write(self.fd, data)  # last attempt: let a real error surface
+                    continue
+                if n > 0:
+                    off += n
+                elif retries >= 50:
+                    os.write(fd, chunk)
+                    return
+                else:
+                    retries += 1
+                    time.sleep(0.0002)
 
     def emit(self, etype, code, value):
-        self.write(self.pack(etype, code, value))
+        self.write(EV_FMT.pack(0, 0, etype, code, value))
 
     def sync(self):
-        self.emit(EV_SYN, 0, 0)
+        self.write(_SYN_EVENT)
 
     def close(self):
         try:
@@ -206,6 +227,26 @@ class Output:
         self.dry = dry
         self.pressed = set()
         self.main = self.absdev = None
+        # Static headers for each report layout; only the value fields change.
+        def buf(*events):
+            return bytearray(b"".join(EV_FMT.pack(0, 0, t, c, v) for t, c, v in events))
+
+        self._rel_xy_buf = buf((EV_REL, REL_X, 0), (EV_REL, REL_Y, 0), (EV_SYN, 0, 0))
+        self._rel_xy_mv = memoryview(self._rel_xy_buf)
+        self._rel_x_buf = buf((EV_REL, REL_X, 0), (EV_SYN, 0, 0))
+        self._rel_x_mv = memoryview(self._rel_x_buf)
+        self._rel_y_buf = buf((EV_REL, REL_Y, 0), (EV_SYN, 0, 0))
+        self._rel_y_mv = memoryview(self._rel_y_buf)
+        self._abs_buf = buf((EV_ABS, ABS_X, 0), (EV_ABS, ABS_Y, 0), (EV_SYN, 0, 0))
+        self._abs_mv = memoryview(self._abs_buf)
+        # Memoise small repeated reports (key repeats, wheel steps, common
+        # relative deltas) so the hot path is lookup + memcpy into the batch.
+        self._key_reports = {}
+        self._scroll_reports = {}
+        self._rel_cache = [None] * (41 * 41)  # deltas -20..20 on both axes
+        self._batch = None      # flat [device, items] runs while batching
+        self._b_dev = None
+        self._b_buf = None
         if dry:
             return
         keys = list(range(1, 249)) + list(BTN_CODES)
@@ -219,6 +260,41 @@ class Output:
                 print("absolute pointer device unavailable:", e,
                       "- cursor will not jump to the entry point")
         time.sleep(0.5)  # let the compositor notice the new devices
+
+    def begin_batch(self):
+        """Queue reports for one socket read; end_batch flushes them in order."""
+        if not self.dry:
+            self._batch = []
+            self._b_dev = None
+            self._b_buf = None
+
+    def end_batch(self):
+        runs = self._batch
+        self._batch = None
+        self._b_dev = None
+        self._b_buf = None
+        if runs:
+            for i in range(0, len(runs), 2):
+                data = b"".join(runs[i + 1])
+                if len(data) <= MAX_BATCH:
+                    runs[i].write(data)
+                else:
+                    for off in range(0, len(data), MAX_BATCH):
+                        runs[i].write(data[off:off + MAX_BATCH])
+
+    def _deliver(self, dev, mv):
+        runs = self._batch
+        if runs is None:
+            dev.write(mv)
+            return
+        if self._b_dev is dev:
+            self._b_buf.append(mv)
+        else:
+            buf = [mv]
+            self._b_dev = dev
+            self._b_buf = buf
+            runs.append(dev)
+            runs.append(buf)
 
     def _emit(self, dev, t, c, v):
         if self.dry:
@@ -238,41 +314,96 @@ class Output:
         if self.dry:
             print(f"emit main type={EV_REL} dx={dx} dy={dy}; sync")
             return
-        # Both axes plus one EV_SYN in a single write: that is one motion report,
-        # which is smoother and half the syscalls of emitting the axes apart.
-        data = b""
+        if -20 <= dx <= 20 and -20 <= dy <= 20:
+            idx = (dx + 20) * 41 + (dy + 20)
+            report = self._rel_cache[idx]
+            if report is None:
+                if dx:
+                    if dy:
+                        report = (EV_FMT.pack(0, 0, EV_REL, REL_X, dx)
+                                  + EV_FMT.pack(0, 0, EV_REL, REL_Y, dy) + _SYN_EVENT)
+                    else:
+                        report = EV_FMT.pack(0, 0, EV_REL, REL_X, dx) + _SYN_EVENT
+                else:
+                    report = EV_FMT.pack(0, 0, EV_REL, REL_Y, dy) + _SYN_EVENT
+                self._rel_cache[idx] = report
+            self._deliver(self.main, report)
+            return
         if dx:
-            data += self.main.pack(EV_REL, REL_X, dx)
-        if dy:
-            data += self.main.pack(EV_REL, REL_Y, dy)
-        data += self.main.pack(EV_SYN, 0, 0)
-        self.main.write(data)
+            if dy:
+                b = self._rel_xy_buf
+                I32.pack_into(b, 20, dx)
+                I32.pack_into(b, 44, dy)
+                mv = self._rel_xy_mv
+            else:
+                b = self._rel_x_buf
+                I32.pack_into(b, 20, dx)
+                mv = self._rel_x_mv
+        else:
+            b = self._rel_y_buf
+            I32.pack_into(b, 20, dy)
+            mv = self._rel_y_mv
+        self._deliver(self.main, bytes(mv))
 
     def key(self, code, val):
-        self._emit("main", EV_KEY, code, val)
-        self._sync("main")
+        if self.dry:
+            self._emit("main", EV_KEY, code, val)
+            self._sync("main")
+        else:
+            ck = (code << 1) | (1 if val else 0)
+            report = self._key_reports.get(ck)
+            if report is None:
+                report = EV_FMT.pack(0, 0, EV_KEY, code, val) + _SYN_EVENT
+                if len(self._key_reports) < 1024:
+                    self._key_reports[ck] = report
+            self._deliver(self.main, report)
         (self.pressed.add if val else self.pressed.discard)(code)
 
     def scroll(self, h, v):
-        if v:
-            self._emit("main", EV_REL, REL_WHEEL, v)
-        if h:
-            self._emit("main", EV_REL, REL_HWHEEL, h)
-        self._sync("main")
+        if self.dry:
+            if v:
+                self._emit("main", EV_REL, REL_WHEEL, v)
+            if h:
+                self._emit("main", EV_REL, REL_HWHEEL, h)
+            self._sync("main")
+        else:
+            k = (h, v)
+            report = self._scroll_reports.get(k)
+            if report is None:
+                if v:
+                    if h:
+                        report = (EV_FMT.pack(0, 0, EV_REL, REL_WHEEL, v)
+                                  + EV_FMT.pack(0, 0, EV_REL, REL_HWHEEL, h) + _SYN_EVENT)
+                    else:
+                        report = EV_FMT.pack(0, 0, EV_REL, REL_WHEEL, v) + _SYN_EVENT
+                elif h:
+                    report = EV_FMT.pack(0, 0, EV_REL, REL_HWHEEL, h) + _SYN_EVENT
+                else:
+                    report = _SYN_EVENT
+                if len(self._scroll_reports) < 1024:
+                    self._scroll_reports[k] = report
+            self._deliver(self.main, report)
 
     def position(self, x, y):
         if self.dry or self.absdev:
-            x = max(0, min(ABS_MAX, x))
-            y = max(0, min(ABS_MAX, y))
+            if x < 0:
+                x = 0
+            elif x > ABS_MAX:
+                x = ABS_MAX
+            if y < 0:
+                y = 0
+            elif y > ABS_MAX:
+                y = ABS_MAX
             if self.dry:
                 print(f"emit abs type={EV_ABS} x={x} y={y}; sync")
                 return
-            # One write for the whole report, same as relative motion.
-            self.absdev.write(
-                self.absdev.pack(EV_ABS, ABS_X, x)
-                + self.absdev.pack(EV_ABS, ABS_Y, y)
-                + self.absdev.pack(EV_SYN, 0, 0)
-            )
+            b = self._abs_buf
+            I32.pack_into(b, 20, x)
+            I32.pack_into(b, 44, y)
+            if self._batch is None:
+                self.absdev.write(self._abs_mv)
+            else:
+                self._deliver(self.absdev, bytes(self._abs_mv))
 
     def release_all(self):
         for code in list(self.pressed):
@@ -284,14 +415,24 @@ class Output:
                 d.close()
 
 
+def _which(cmd):
+    """shutil.which without importing shutil's compression/lzma modules."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d or ".", cmd)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
 class Clipboard:
     """Text clipboard via wl-clipboard (wl-copy / wl-paste)."""
 
     def __init__(self, enabled):
-        self.enabled = bool(enabled and shutil.which("wl-copy") and shutil.which("wl-paste"))
+        self.enabled = bool(enabled and _which("wl-copy") and _which("wl-paste"))
         self.last = None
 
     def get(self):
+        import subprocess
         try:
             r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=2)
             if r.returncode != 0:
@@ -301,6 +442,7 @@ class Clipboard:
             return None
 
     def set(self, text):
+        import subprocess
         self.last = text
         try:
             subprocess.run(["wl-copy"], input=text.encode(), timeout=5,
@@ -318,6 +460,9 @@ class MotionState:
 
     def __init__(self):
         self.seq = None
+        # Serialises seq check + position write between the TCP and UDP paths;
+        # batched TCP reports must not overwrite a newer UDP datagram.
+        self.lock = threading.Lock()
 
     def take(self, seq):
         if self.seq is not None and ((seq - self.seq) & 0xFFFFFFFF) >= 0x80000000:
@@ -327,7 +472,8 @@ class MotionState:
 
 
 UDP_FMT = ">8sIii"  # token, seq, x, y
-UDP_SIZE = struct.calcsize(UDP_FMT)
+UDP_STRUCT = struct.Struct(UDP_FMT)
+UDP_SIZE = UDP_STRUCT.size
 
 
 def udp_motion_loop(udp, udp_token, peer_ip, out, motion, stop):
@@ -336,44 +482,185 @@ def udp_motion_loop(udp, udp_token, peer_ip, out, motion, stop):
     A dropped or late datagram is simply superseded by the next one, so a relay
     stall costs a frame instead of blocking the TCP stream behind it.
     """
+    buf = bytearray(64)
+    unpack = UDP_STRUCT.unpack_from
+    take = motion.take
+    position = out.position
+    recv = udp.recvfrom_into
+    last_rx = 0
     while not stop.is_set():
         try:
-            data, addr = udp.recvfrom(64)
+            n, addr = recv(buf, 64)
         except socket.timeout:
             continue
         except OSError:
             break
-        if addr[0] != peer_ip or len(data) != UDP_SIZE:
-            continue
-        tok, seq, x, y = struct.unpack(UDP_FMT, data)
-        if tok != udp_token:
-            continue
-        if motion.take(seq):
-            out.position(x, y)
+        now = time.monotonic_ns()
+        # A backlog of datagrams only has one useful endpoint: the newest
+        # position. Only pay for draining when packets are arriving back to
+        # back (a sender batches at ~8 ms, so isolated packets skip it); a
+        # non-blocking recv is used just for the drain.
+        with motion.lock:
+            latest = None
+            if n == UDP_SIZE and addr[0] == peer_ip:
+                tok, seq, x, y = unpack(buf)
+                if tok == udp_token and take(seq):
+                    latest = (x, y)
+            if now - last_rx < 1_000_000:
+                try:
+                    udp.settimeout(0)
+                    while True:
+                        try:
+                            n, addr = recv(buf, 64)
+                        except (BlockingIOError, socket.timeout):
+                            break
+                        except OSError:
+                            return
+                        if n != UDP_SIZE or addr[0] != peer_ip:
+                            continue
+                        tok, seq, x, y = unpack(buf)
+                        if tok == udp_token and take(seq):
+                            latest = (x, y)
+                except OSError:
+                    return
+                finally:
+                    try:
+                        udp.settimeout(0.25)
+                    except OSError:
+                        pass
+            if latest is not None:
+                position(latest[0], latest[1])
+        last_rx = time.monotonic_ns()
 
 
 def handle_line(out, clip, line, motion=None):
-    parts = line.split()
-    if not parts:
-        return
-    cmd = parts[0]
-    if cmd == "M" and len(parts) == 3:
-        out.move(int(parts[1]), int(parts[2]))
-    elif cmd == "K" and len(parts) == 3:
-        out.key(int(parts[1]), int(parts[2]))
-    elif cmd == "S" and len(parts) == 3:
-        out.scroll(int(parts[1]), int(parts[2]))
-    elif cmd == "P" and len(parts) == 4:
-        if motion is None or motion.take(int(parts[1])):
-            out.position(int(parts[2]), int(parts[3]))
-    elif cmd == "P" and len(parts) == 3:
-        out.position(int(parts[1]), int(parts[2]))
-    elif cmd == "R":
+    # Bytes on the live path (handle_client reads makefile("rb")); str kept
+    # working for callers/tests that invoke handle_line directly.
+    if type(line) is str:
+        line = line.encode()
+    c = line[0] if line else 0
+    if c <= 32:                      # blank / leading whitespace
+        line = line.lstrip()
+        if not line:
+            return
+        c = line[0]
+    if c == 80:                      # P <seq> <x> <y>  or legacy P <x> <y>
+        parts = line.split()
+        n = len(parts)
+        if n == 4:
+            if motion is None or motion.take(int(parts[1])):
+                out.position(int(parts[2]), int(parts[3]))
+        elif n == 3:
+            out.position(int(parts[1]), int(parts[2]))
+    elif c == 77:                    # M <dx> <dy>
+        parts = line.split()
+        if len(parts) == 3:
+            out.move(int(parts[1]), int(parts[2]))
+    elif c == 75:                    # K <evdev> <0|1>
+        parts = line.split()
+        if len(parts) == 3:
+            out.key(int(parts[1]), int(parts[2]))
+    elif c == 83:                    # S <h> <v>
+        parts = line.split()
+        if len(parts) == 3:
+            out.scroll(int(parts[1]), int(parts[2]))
+    elif c == 82:                    # R
         out.release_all()
-    elif cmd == "C" and len(parts) == 2 and clip.enabled:
-        text = base64.b64decode(parts[1]).decode("utf-8")
-        if len(text.encode()) <= MAX_CLIP and text != clip.last:
-            clip.set(text)
+    elif c == 67:                    # C <base64>
+        parts = line.split()
+        if len(parts) == 2 and clip is not None and clip.enabled:
+            text = base64.b64decode(parts[1]).decode("utf-8")
+            if len(text.encode()) <= MAX_CLIP and text != clip.last:
+                clip.set(text)
+
+
+def handle_lines(out, clip, lines, motion):
+    """Process one socket read's complete lines, non-dry.
+
+    Consecutive absolute positions within a read are idempotent (only the
+    newest one matters for where the cursor ends up), so they are coalesced
+    until the next non-motion event or the end of the read. Reports are queued
+    per contiguous device run by Output.begin_batch/end_batch, preserving
+    cross-device order while cutting writes by orders of magnitude in a burst.
+    """
+    if out.dry:
+        for line in lines:
+            if line:
+                try:
+                    handle_line(out, clip, line, motion)
+                except (ValueError, IndexError):
+                    pass
+        return
+    with motion.lock:
+        out.begin_batch()
+        last_seq = motion.seq
+        try:
+            position = out.position
+            move = out.move
+            key = out.key
+            scroll = out.scroll
+            release = out.release_all
+            pending_line = None
+            for line in lines:
+                if not line:
+                    continue
+                c = line[0]
+                if c == 80:              # P
+                    try:
+                        p = line.split()
+                        n = len(p)
+                        if n == 4:
+                            seq = int(p[1])
+                            if last_seq is None or ((seq - last_seq) & 0xFFFFFFFF) < 0x80000000:
+                                last_seq = seq
+                                pending_line = line
+                        elif n == 3:
+                            pending_line = line
+                    except ValueError:
+                        pass
+                    continue
+                if pending_line is not None:
+                    q = pending_line.split()
+                    pending_line = None
+                    try:
+                        position(int(q[-2]), int(q[-1]))
+                    except (ValueError, IndexError):
+                        pass
+                try:
+                    if c == 77:              # M
+                        p = line.split()
+                        if len(p) == 3:
+                            move(int(p[1]), int(p[2]))
+                    elif c == 75:            # K
+                        p = line.split()
+                        if len(p) == 3:
+                            key(int(p[1]), int(p[2]))
+                    elif c == 83:            # S
+                        p = line.split()
+                        if len(p) == 3:
+                            scroll(int(p[1]), int(p[2]))
+                    elif c == 82:            # R
+                        release()
+                    elif c == 67:            # C
+                        if clip is not None and clip.enabled:
+                            p = line.split()
+                            if len(p) == 2:
+                                text = base64.b64decode(p[1]).decode("utf-8")
+                                if len(text.encode()) <= MAX_CLIP and text != clip.last:
+                                    clip.set(text)
+                    elif c <= 32:            # leading whitespace / blank
+                        handle_line(out, clip, line, motion)
+                except (ValueError, IndexError):
+                    pass
+            if pending_line is not None:
+                q = pending_line.split()
+                try:
+                    position(int(q[-2]), int(q[-1]))
+                except (ValueError, IndexError):
+                    pass
+        finally:
+            motion.seq = last_seq
+            out.end_batch()
 
 
 def poll_clipboard(clip, send_line, stop):
@@ -391,6 +678,7 @@ def watch_clipboard(clip, send_line, stop):
     """Event-driven: wl-paste --watch runs a command only when the clipboard
     changes, so nothing wakes up while it is idle. Falls back to polling if
     --watch is unavailable."""
+    import subprocess
     cmd = ["wl-paste", "--watch", "sh", "-c", "base64 -w0; echo"]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -434,8 +722,76 @@ def install_signals(pairing, minutes):
         pass
 
 
+# Tiny pure-Python SHA-256/HMAC for the handshake. Importing hashlib pulls in
+# OpenSSL (~2.5 MB RSS and ~10 ms at startup) only to hash a 32-byte nonce a
+# couple of times per connection; this keeps the idle receiver lean.
+_SHA256_K = (
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+)
+
+
+def _sha256(data):
+    h0, h1, h2, h3, h4, h5, h6, h7 = (
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    )
+    bitlen = len(data) * 8
+    data = data + b"\x80" + b"\x00" * ((55 - len(data)) % 64) + bitlen.to_bytes(8, "big")
+    for off in range(0, len(data), 64):
+        w = list(struct.unpack_from(">16I", data, off)) + [0] * 48
+        for i in range(16, 64):
+            x, y = w[i - 15], w[i - 2]
+            s0 = (((x >> 7) | (x << 25)) ^ ((x >> 18) | (x << 14)) ^ (x >> 3)) & 0xFFFFFFFF
+            s1 = (((y >> 17) | (y << 15)) ^ ((y >> 19) | (y << 13)) ^ (y >> 10)) & 0xFFFFFFFF
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xFFFFFFFF
+        a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for i in range(64):
+            s1 = (((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7))) & 0xFFFFFFFF
+            ch = (e & f) ^ (~e & g)
+            t1 = (h + s1 + ch + _SHA256_K[i] + w[i]) & 0xFFFFFFFF
+            s0 = (((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10))) & 0xFFFFFFFF
+            maj = (a & b) ^ (a & c) ^ (b & c)
+            t2 = (s0 + maj) & 0xFFFFFFFF
+            h, g, f, e, d, c, b, a = (
+                g, f, e, (d + t1) & 0xFFFFFFFF, c, b, a, (t1 + t2) & 0xFFFFFFFF,
+            )
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+        h5 = (h5 + f) & 0xFFFFFFFF
+        h6 = (h6 + g) & 0xFFFFFFFF
+        h7 = (h7 + h) & 0xFFFFFFFF
+    return struct.pack(">8I", h0, h1, h2, h3, h4, h5, h6, h7)
+
+
+def _compare_digest(a, b):
+    if len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        if type(x) is str:
+            x, y = ord(x), ord(y)
+        diff |= x ^ y
+    return diff == 0
+
+
 def hmac_hex(secret, nonce):
-    return hmac.new(secret.encode(), nonce.encode(), hashlib.sha256).hexdigest()
+    key = secret.encode()
+    if len(key) > 64:
+        key = _sha256(key)
+    key = key + b"\x00" * (64 - len(key))
+    ipad = bytes(b ^ 0x36 for b in key)
+    opad = bytes(b ^ 0x5C for b in key)
+    return _sha256(opad + _sha256(ipad + nonce.encode())).hex()
 
 
 class Pairing:
@@ -477,7 +833,7 @@ class Pairing:
     def new_code(self, minutes=10):
         # No leading zero: a code shown or copied without it (a 6-digit code
         # formatted as a number by a menu, or typed by hand) would be a mismatch.
-        self.code = str(secrets.randbelow(900_000) + 100_000)
+        self.code = str(int.from_bytes(os.urandom(4), "big") % 900_000 + 100_000)
         self.expires = time.time() + minutes * 60
         # Published for the desktop menu; it shows the code while it is fresh.
         try:
@@ -513,10 +869,10 @@ class Pairing:
             except ValueError:
                 pass
             for cand in candidates:
-                if hmac.compare_digest(response, hmac_hex(cand, nonce)):
+                if _compare_digest(response, hmac_hex(cand, nonce)):
                     return "pair"
         for key in self.devices.values():
-            if hmac.compare_digest(response, hmac_hex(key, nonce)):
+            if _compare_digest(response, hmac_hex(key, nonce)):
                 return "key"
         return None
 
@@ -534,22 +890,24 @@ def handle_client(conn, out, clip, token, pairing):
         with lock:
             conn.sendall((s + "\n").encode())
 
-    nonce = secrets.token_hex(16)
-    f = conn.makefile("r", encoding="utf-8", errors="replace")
+    nonce = os.urandom(16).hex()
+    # Binary lines on the live path (no UTF-8 decode / universal-newline work
+    # per event); only the few handshake lines are decoded.
+    f = conn.makefile("rb")
 
     if token:
         # Legacy shared token: unchanged behaviour for existing setups.
         send_line("CHALLENGE " + nonce)
-        reply = f.readline().strip()
+        reply = f.readline().decode("utf-8", "replace").strip()
         expected = "AUTH " + hmac_hex(token, nonce)
-        if not hmac.compare_digest(reply.encode(), expected.encode()):
+        if not _compare_digest(reply.encode(), expected.encode()):
             print("authentication failed, dropping")
             return
         how = "token"
     else:
         mode = "key" if pairing.devices and not pairing.code_valid() else "pair"
         send_line("CHALLENGE %s %s" % (nonce, mode))
-        reply = f.readline().strip()
+        reply = f.readline().decode("utf-8", "replace").strip()
         parts = reply.split()
         how = pairing.verify(nonce, parts[1]) if len(parts) == 2 and parts[0] == "AUTH" else None
         if how is None:
@@ -559,7 +917,7 @@ def handle_client(conn, out, clip, token, pairing):
             # Acknowledge before reading KEY: the client waits for PAIRED before
             # it sends its key, so reading first would deadlock both sides.
             send_line("PAIRED")
-            kp = f.readline().strip().split(None, 2)
+            kp = f.readline().decode("utf-8", "replace").strip().split(None, 2)
             if len(kp) != 3 or kp[0] != "KEY" or len(kp[1]) < 32:
                 print("pairing failed: bad key message")
                 return
@@ -574,7 +932,7 @@ def handle_client(conn, out, clip, token, pairing):
     udp.bind(("", 0))
     udp.settimeout(0.25)
     udp_port = udp.getsockname()[1]
-    udp_token = secrets.token_bytes(8)
+    udp_token = os.urandom(8)
     motion = MotionState()
     peer_ip = conn.getpeername()[0]
 
@@ -593,11 +951,22 @@ def handle_client(conn, out, clip, token, pairing):
         threading.Thread(target=watch_clipboard, args=(clip, send_line, stop),
                          daemon=True).start()
     try:
-        for line in f:
-            try:
-                handle_line(out, clip, line, motion)
-            except (ValueError, IndexError):
-                pass
+        # read1() returns as soon as anything is available (never waits to fill
+        # the buffer), so an isolated key is still replayed immediately. Each
+        # chunk is processed in one pass: absolute positions coalesce and the
+        # uinput reports are written per contiguous device run.
+        pending = b""
+        while True:
+            chunk = f.read1(16384)
+            if not chunk:
+                break
+            data = pending + chunk
+            lines = data.split(b"\n")
+            pending = lines.pop()
+            if lines:
+                handle_lines(out, clip, lines, motion)
+        if pending:
+            handle_lines(out, clip, [pending], motion)
     except OSError:
         pass
     finally:
@@ -633,22 +1002,78 @@ def serve(out, clip, host, port, token, pairing):
             print("disconnected")
 
 
+_USAGE = """usage: receiver.py [-h] [--host HOST] [--port PORT] [--token TOKEN] [--reset-pairing]
+                   [--forget NAME] [--pair-new] [--pair-minutes PAIR_MINUTES] [--dry-run]
+                   [--no-abs] [--no-clipboard]"""
+
+
+def _parse_args(argv):
+    class A:
+        pass
+    a = A()
+    a.host = "0.0.0.0"
+    a.port = 24800
+    a.token = None
+    a.reset_pairing = False
+    a.forget = None
+    a.pair_new = False
+    a.pair_minutes = 10
+    a.dry_run = False
+    a.no_abs = False
+    a.no_clipboard = False
+    i = 0
+    n = len(argv)
+    while i < n:
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print(_USAGE)
+            raise SystemExit(0)
+        name, sep, inline = arg.partition("=")
+        if name in ("--host", "--port", "--token", "--forget", "--pair-minutes"):
+            if sep:
+                val = inline
+            elif i + 1 < n:
+                i += 1
+                val = argv[i]
+            else:
+                print("receiver.py: error: argument %s expected one argument" % name, file=sys.stderr)
+                raise SystemExit(2)
+            if name == "--host":
+                a.host = val
+            elif name == "--token":
+                a.token = val
+            elif name == "--forget":
+                a.forget = val
+            else:
+                try:
+                    num = int(val)
+                except ValueError:
+                    print("receiver.py: error: argument %s: invalid int value: %r" % (name, val), file=sys.stderr)
+                    raise SystemExit(2)
+                if name == "--port":
+                    a.port = num
+                else:
+                    a.pair_minutes = num
+        elif name == "--reset-pairing" and not sep:
+            a.reset_pairing = True
+        elif name == "--pair-new" and not sep:
+            a.pair_new = True
+        elif name == "--dry-run" and not sep:
+            a.dry_run = True
+        elif name == "--no-abs" and not sep:
+            a.no_abs = True
+        elif name == "--no-clipboard" and not sep:
+            a.no_clipboard = True
+        else:
+            print("receiver.py: error: unrecognized arguments: %s" % arg, file=sys.stderr)
+            print(_USAGE, file=sys.stderr)
+            raise SystemExit(2)
+        i += 1
+    return a
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=24800)
-    ap.add_argument("--token", help="legacy shared token; omit to use device pairing")
-    ap.add_argument("--reset-pairing", action="store_true",
-                    help="forget every paired device, then exit")
-    ap.add_argument("--forget", metavar="NAME",
-                    help="forget one paired device by name, then exit")
-    ap.add_argument("--pair-new", action="store_true",
-                    help="show a fresh pairing code even if devices are already paired")
-    ap.add_argument("--pair-minutes", type=int, default=10)
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--no-abs", action="store_true", help="skip the absolute pointer device")
-    ap.add_argument("--no-clipboard", action="store_true")
-    args = ap.parse_args()
+    args = _parse_args(sys.argv[1:])
 
     pairing = Pairing()
     if args.reset_pairing:

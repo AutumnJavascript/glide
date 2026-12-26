@@ -401,20 +401,43 @@ var sock: Int32 = -1
 // so a "why did the pointer do that" question can actually be answered.
 let logPath = ("~/Library/Logs/Glide.log" as NSString).expandingTildeInPath
 let logQueue = DispatchQueue(label: "glide.log")
+var logHandle: FileHandle?
+
+func logTimestamp() -> String {
+    var t = time_t()
+    time(&t)
+    var tm = tm()
+    gmtime_r(&t, &tm)
+    var buf = [CChar](repeating: 0, count: 24)
+    _ = strftime(&buf, buf.count, "%Y-%m-%dT%H:%M:%SZ", &tm)
+    return String(cString: buf)
+}
 
 func logLine(_ s: String) {
     print(s)
     logQueue.async {
-        let ts = ISO8601DateFormatter().string(from: Date())
+        let ts = logTimestamp()
         let line = Data("\(ts) \(s)\n".utf8)
-        if let h = FileHandle(forWritingAtPath: logPath) {
-            h.seekToEndOfFile()
+        if logHandle == nil {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: logPath) {
+                fm.createFile(atPath: logPath, contents: nil)
+            }
+            logHandle = FileHandle(forWritingAtPath: logPath)
+            logHandle?.seekToEndOfFile()
+        }
+        if let h = logHandle {
             h.write(line)
-            try? h.close()
         } else {
             try? line.write(to: URL(fileURLWithPath: logPath))
         }
     }
+}
+
+/// Monotonic nanoseconds for hot-path throttles. Date() allocated a Date per
+/// mouse event just to compare against the last throttle timestamp.
+@inline(__always) func nowNanos() -> UInt64 {
+    DispatchTime.now().uptimeNanoseconds
 }
 
 // Hide the local cursor while the other machine owns the pointer. Hiding is the
@@ -430,11 +453,12 @@ func hidePointer() {
 
 // macOS re-shows the cursor on pointer motion, so a single hide at handoff does
 // not survive. Re-assert it while moving, throttled so it stays cheap.
-var lastHideAttempt = Date.distantPast
+var lastHideNanos: UInt64 = 0
 func keepCursorHidden() {
     guard hideCursor else { return }
-    guard Date().timeIntervalSince(lastHideAttempt) > 0.05 else { return }
-    lastHideAttempt = Date()
+    let now = nowNanos()
+    guard now &- lastHideNanos > 50_000_000 else { return }
+    lastHideNanos = now
     CGDisplayHideCursor(CGMainDisplayID())
     cursorHides += 1
 }
@@ -449,6 +473,7 @@ func showPointer() {
 // Restore normal pointer tracking. Every exit path must call this, otherwise a
 // crash or a dropped link leaves the Mac cursor disassociated (frozen) or hidden.
 func restorePointer() {
+    stopPointerWatchdog()
     CGAssociateMouseAndMouseCursorPosition(1)
     showPointer()
 }
@@ -501,6 +526,34 @@ func sendSync(_ s: String) -> Bool {
     return n >= 0
 }
 
+// Key/button lines are tiny and repeat constantly ("K 30 1"). Cache the wire
+// bytes per (evdev, value) and skip the String interpolation + utf8 array
+// allocation on every key event; the write still goes through sendQueue so a
+// stalled link can never block the event tap.
+var keyWireCache: [Int: [UInt8]] = [:]
+func sendKey(_ ev: Int, _ down: Bool) {
+    guard linkOpen else { return }
+    let cacheKey = (ev << 1) | (down ? 1 : 0)
+    let bytes: [UInt8]
+    if let cached = keyWireCache[cacheKey] {
+        bytes = cached
+    } else {
+        bytes = Array("K \(ev) \(down ? 1 : 0)\n".utf8)
+        keyWireCache[cacheKey] = bytes
+    }
+    sendLock.lock()
+    sendPending += 1
+    let generation = linkGeneration
+    sendLock.unlock()
+    sendQueue.async {
+        let n = bytes.withUnsafeBytes { write(sock, $0.baseAddress, bytes.count) }
+        sendLock.lock(); sendPending -= 1; sendLock.unlock()
+        if n < 0 {
+            DispatchQueue.main.async { linkLost(generation: generation) }
+        }
+    }
+}
+
 // MARK: - udp motion channel
 
 // Motion goes out as unreliable datagrams, each carrying an absolute position
@@ -508,9 +561,10 @@ func sendSync(_ s: String) -> Bool {
 // one late packet holds up everything behind it. Keys, buttons, scroll and
 // clipboard stay on the authenticated TCP stream.
 var udpSock: Int32 = -1
-var udpToken = Data()
+var udpTokenW0: UInt32 = 0
+var udpTokenW1: UInt32 = 0
 var motionSeq: UInt32 = 0
-var lastTcpMotion = Date.distantPast
+var lastTcpMotionNanos: UInt64 = 0
 // Older receivers ignore "P <seq> <x> <y>". Only use the sequenced form when
 // the receiver advertised the UDP channel, which implies the new protocol.
 var seqP = false
@@ -556,22 +610,34 @@ func udpEndpoint(in okLine: String) -> (Int, Data)? {
     return (port, tok)
 }
 
-func sendMotionUDP(_ x: Int, _ y: Int, _ seq: UInt32) {    guard udpSock >= 0 else { return }
-    var pkt = Data(capacity: 20)
-    pkt.append(udpToken)
-    var a = seq.bigEndian
-    withUnsafeBytes(of: &a) { pkt.append(contentsOf: $0) }
-    var b = Int32(x).bigEndian
-    withUnsafeBytes(of: &b) { pkt.append(contentsOf: $0) }
-    var c = Int32(y).bigEndian
-    withUnsafeBytes(of: &c) { pkt.append(contentsOf: $0) }
-    pkt.withUnsafeBytes { _ = write(udpSock, $0.baseAddress, pkt.count) }
+func sendMotionUDP(_ x: Int, _ y: Int, _ seq: UInt32) {
+    guard udpSock >= 0 else { return }
+    // <8s token><u32 seq><i32 x><i32 y>, big-endian: a 20-byte stack tuple
+    // instead of four Data appends per motion packet.
+    var pkt = (udpTokenW0.bigEndian, udpTokenW1.bigEndian, seq.bigEndian,
+               Int32(x).bigEndian, Int32(y).bigEndian)
+    withUnsafeBytes(of: &pkt) { _ = write(udpSock, $0.baseAddress, 20) }
 }
 
-var lineBuf = [CChar](repeating: 0, count: 2_000_000)
+/// Splits the 8-byte UDP token into two big-endian words once per connection.
+func setUDPToken(_ tok: Data) {
+    udpTokenW0 = 0
+    udpTokenW1 = 0
+    let b = [UInt8](tok)
+    guard b.count == 8 else { return }
+    for i in 0..<4 {
+        udpTokenW0 = (udpTokenW0 << 8) | UInt32(b[i])
+        udpTokenW1 = (udpTokenW1 << 8) | UInt32(b[i + 4])
+    }
+}
+
+// getline grows its heap buffer only to the longest line actually received;
+// the old fixed 2 MB lineBuf was resident for the whole process lifetime.
+var lineReadPtr: UnsafeMutablePointer<CChar>?
+var lineReadCap = 0
 func readLine(_ fp: UnsafeMutablePointer<FILE>) -> String? {
-    guard fgets(&lineBuf, Int32(lineBuf.count), fp) != nil else { return nil }
-    return String(cString: lineBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard getline(&lineReadPtr, &lineReadCap, fp) >= 0, let p = lineReadPtr else { return nil }
+    return String(cString: p).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 enum ConnectResult {
@@ -740,7 +806,7 @@ func establish(promptForCode: Bool) -> ConnectResult {
             seqP = true
             udpSock = connectUDP(host: args[1], port: port)
             if udpSock >= 0 {
-                udpToken = tok
+                setUDPToken(tok)
                 logLine("motion: udp \(args[1]):\(port)")
             } else {
                 logLine("cannot reach udp port \(port); staying on tcp")
@@ -931,7 +997,7 @@ let modFlag: [Int64: CGEventFlags] = [
 
 // MARK: - handoff state
 
-var ignoreUntil = Date.distantPast  // ignore the synthetic movement our own cursor warp can cause
+var ignoreUntilNanos: UInt64 = 0  // ignore synthetic movement our own cursor warp can cause
 var remote = false          // true while the Linux machine has control
 var armed = true            // false right after returning, until the cursor leaves the edge
 var rx = 0.0, ry = 0.0      // true cursor position on the Linux screen, in Linux px
@@ -943,7 +1009,29 @@ var pin = CGPoint.zero      // where the Mac cursor is parked while Linux has co
 // before the return edge goes live.
 var remoteArmed = false
 var entryX = 0.0, entryY = 0.0
-var lastEdgeLog = Date.distantPast
+var lastEdgeLogNanos: UInt64 = 0
+
+// Safety net for the Mac pointer while Linux owns it. Running the timer only
+// while remote avoids 10 idle wakeups/s for the entire life of the menu bar app.
+var pointerWatchdog: Timer?
+func startPointerWatchdog() {
+    guard pointerWatchdog == nil else { return }
+    let t = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+        guard remote else { return }
+        // Backstop: pull the pointer home unconditionally. The position API reports
+        // the frozen disassociated value, so a drift test against it is useless —
+        // just re-park on a timer as well as on every event.
+        CGWarpMouseCursorPosition(pin)
+        CGAssociateMouseAndMouseCursorPosition(0)
+        keepCursorHidden()
+    }
+    t.tolerance = 0.05
+    pointerWatchdog = t
+}
+func stopPointerWatchdog() {
+    pointerWatchdog?.invalidate()
+    pointerWatchdog = nil
+}
 
 func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), hi) }
 
@@ -957,11 +1045,14 @@ func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), 
 // what creates a dead zone for slow movement, so never drop the remainder.
 var pendDX = 0.0, pendDY = 0.0
 var flushScheduled = false
+var motionDirty = false
 var lastSentX = Int.min, lastSentY = Int.min
 
 @discardableResult
 func flushMotion() -> Bool {
     flushScheduled = false
+    guard motionDirty else { return false }
+    motionDirty = false
     if absMotion {
         // Absolute mode: the receiver just plants the cursor where we say, on a
         // device the compositor does not accelerate. `rx`/`ry` ARE the cursor
@@ -977,8 +1068,9 @@ func flushMotion() -> Bool {
             sendMotionUDP(fx, fy, seq)
             // Low-rate TCP copy. If the datagrams are being dropped somewhere on
             // the path, the cursor still moves coarsely instead of not at all.
-            if Date().timeIntervalSince(lastTcpMotion) > 0.25 {
-                lastTcpMotion = Date()
+            let now = nowNanos()
+            if now &- lastTcpMotionNanos > 250_000_000 {
+                lastTcpMotionNanos = now
                 sendAbsLine(fx, fy, seq)
             }
         } else {
@@ -997,9 +1089,14 @@ func flushMotion() -> Bool {
 }
 
 func queueMotion(dx: Double, dy: Double) {
-    // Deltas arrive already scaled by `speed` (see remoteMove).
-    pendDX += dx
-    pendDY += dy
+    // Absolute mode reads rx/ry directly at flush, so the pending accumulators
+    // are only needed for relative motion.
+    if !absMotion {
+        // Deltas arrive already scaled by `speed` (see remoteMove).
+        pendDX += dx
+        pendDY += dy
+    }
+    motionDirty = true
     guard !flushScheduled else { return }
     flushScheduled = true
     DispatchQueue.main.asyncAfter(deadline: .now() + batchMs / 1000) { flushMotion() }
@@ -1012,16 +1109,18 @@ func sendPos() {
     let seq = nextSeq()
     sendAbsLine(fx, fy, seq)
     sendMotionUDP(fx, fy, seq)
-    lastTcpMotion = Date()
+    lastTcpMotionNanos = nowNanos()
 }
 
 func enterRemote(x: Double, y: Double) {
     pendDX = 0; pendDY = 0  // don't drag Mac-side leftovers onto the remote
+    motionDirty = false
     remote = true
     // Park the Mac cursor in the middle of the menu bar: nothing there highlights on
     // hover, and it avoids the Dock and screen corners (Hot Corners, Mission Control).
     pin = CGPoint(x: bounds.midX, y: bounds.minY + 12)
-    ignoreUntil = Date().addingTimeInterval(0.15)
+    ignoreUntilNanos = nowNanos() &+ 150_000_000
+    startPointerWatchdog()
     CGWarpMouseCursorPosition(pin)
     let err = CGAssociateMouseAndMouseCursorPosition(0)  // freeze the Mac cursor
     hidePointer()
@@ -1040,6 +1139,7 @@ func leaveRemote(to p: CGPoint?) {
     if debug { print("leaving: est=(\(Int(rx)),\(Int(ry)))") }
     flushMotion()
     remote = false
+    stopPointerWatchdog()
     remoteArmed = false
     // move the Linux cursor off whatever it was resting on, then release keys
     let px = Int(clamp(parkX / W, 0, 1) * 32767)
@@ -1084,9 +1184,12 @@ func tryEnter(loc: CGPoint, dx: Double, dy: Double) -> Bool {
     case .top:    atConfiguredEdge = loc.y <= bounds.minY
     case .bottom: atConfiguredEdge = loc.y >= bounds.maxY - 1
     }
-    if atConfiguredEdge, Date().timeIntervalSince(lastEdgeLog) > 1 {
-        lastEdgeLog = Date()
-        logLine("edge: cursor at \(edge.rawValue) edge, armed=\(armed), d=(\(Int(dx)),\(Int(dy))) — switching=\(armed)")
+    if atConfiguredEdge {
+        let now = nowNanos()
+        if now &- lastEdgeLogNanos > 1_000_000_000 {
+            lastEdgeLogNanos = now
+            logLine("edge: cursor at \(edge.rawValue) edge, armed=\(armed), d=(\(Int(dx)),\(Int(dy))) — switching=\(armed)")
+        }
     }
     guard armed else { return false }   // just came back: wait until the cursor moves away
     let fx = clamp((loc.x - bounds.minX) / bounds.width, 0, 1)
@@ -1122,21 +1225,24 @@ func remoteMove(dx: Double, dy: Double) {
         default: break
         }
     }
-    let fx = clamp(rx / W, 0, 1), fy = clamp(ry / H, 0, 1)
     var back: CGPoint? = nil
     let m: Double = 10  // dead zone: a deliberate push past the edge is needed to return
     let k: Double = 4    // land just inside the edge, not 80pt into the screen
     switch edge {
     case .right where remoteArmed && rx < -m:
+        let fy = clamp(ry / H, 0, 1)
         back = CGPoint(x: bounds.maxX - k,
                        y: clamp(bounds.minY + fy * bounds.height, bounds.minY + k, bounds.maxY - k))
     case .left where remoteArmed && rx > W - 1 + m:
+        let fy = clamp(ry / H, 0, 1)
         back = CGPoint(x: bounds.minX + k,
                        y: clamp(bounds.minY + fy * bounds.height, bounds.minY + k, bounds.maxY - k))
     case .top where remoteArmed && ry > H - 1 + m:
+        let fx = clamp(rx / W, 0, 1)
         back = CGPoint(x: clamp(bounds.minX + fx * bounds.width, bounds.minX + k, bounds.maxX - k),
                        y: bounds.minY + k)
     case .bottom where remoteArmed && ry < -m:
+        let fx = clamp(rx / W, 0, 1)
         back = CGPoint(x: clamp(bounds.minX + fx * bounds.width, bounds.minX + k, bounds.maxX - k),
                        y: bounds.maxY - k)
     default: break
@@ -1289,7 +1395,11 @@ func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
 /// says "the pointer is over there" before the tooltip is read. The glyph is a
 /// template image, so the menu bar supplies its own light/dark ink; the state
 /// change is the fill, not a loud tint.
+// Refresh runs on every handoff; the glyph only depends on these few states.
+var statusIconCache: [String: NSImage] = [:]
 func statusIcon(connected: Bool, remote: Bool, edge: Edge) -> NSImage {
+    let cacheKey = "\(connected)-\(remote)-\(edge.rawValue)"
+    if let cached = statusIconCache[cacheKey] { return cached }
     let size = NSSize(width: 22, height: 18)
     let image = NSImage(size: size, flipped: false) { _ in
         NSColor.black.setFill()
@@ -1348,6 +1458,7 @@ func statusIcon(connected: Bool, remote: Bool, edge: Edge) -> NSImage {
         return true
     }
     image.isTemplate = true
+    statusIconCache[cacheKey] = image
     return image
 }
 
@@ -1758,7 +1869,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         // produced nothing until enough movement popped a fresh cursor pixel.
         var dx = event.getDoubleValueField(unacceleratedX)
         var dy = event.getDoubleValueField(unacceleratedY)
-        if dx == 0 && dy == 0 && Date() > ignoreUntil {
+        if dx == 0 && dy == 0 && nowNanos() >= ignoreUntilNanos {
             // Fallback for older macOS / devices: integer deltas. Only trust
             // them outside the window after a cursor warp, whose jump would
             // otherwise be forwarded as real motion.
@@ -1794,7 +1905,7 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         }
         let down = (type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
         flushMotion()
-        send("K \(code) \(down ? 1 : 0)")
+        sendKey(code, down)
         return nil
 
     case .scrollWheel:
@@ -1849,8 +1960,10 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         if event.getIntegerValueField(.keyboardEventAutorepeat) == 0, let ev = evdevKey(code) {
             let down = (type == .keyDown)
             flushMotion()
-            logLine("key mac=\(code) ev=\(ev) \(down ? "down" : "up") alt=\(event.flags.contains(.maskAlternate)) shift=\(event.flags.contains(.maskShift))")
-            send("K \(ev) \(down ? 1 : 0)")
+            if debug {
+                logLine("key mac=\(code) ev=\(ev) \(down ? "down" : "up") alt=\(event.flags.contains(.maskAlternate)) shift=\(event.flags.contains(.maskShift))")
+            }
+            sendKey(ev, down)
         }
         return nil
 
@@ -1859,8 +1972,8 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         if remote, let flag = modFlag[code], let ev = evdevKey(code) {
             let down = event.flags.contains(flag)
-            logLine("mod mac=\(code) ev=\(ev) \(down ? "down" : "up")")
-            send("K \(ev) \(down ? 1 : 0)")
+            if debug { logLine("mod mac=\(code) ev=\(ev) \(down ? "down" : "up")") }
+            sendKey(ev, down)
         }
         return pass
 
@@ -1913,23 +2026,6 @@ if menuBar?.needsPermission == true {
         print("permission granted, event tap installed")
     }
 }
-
-// Safety net for the Mac pointer while Linux owns it. Disassociation is not
-// reliable enough to depend on: if it lapses the cursor follows the mouse across
-// the Mac, which can trigger Hot Corners and the Dock. So the cursor is hidden
-// (see hidePointer) AND pulled back to the parked spot, which is now invisible.
-var lastDriftLog = Date.distantPast
-var lastBeat = Date.distantPast
-let pointerWatchdog = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-    guard remote else { return }
-    // Backstop: pull the pointer home unconditionally. The position API reports
-    // the frozen disassociated value, so a drift test against it is useless —
-    // just re-park on a timer as well as on every event.
-    CGWarpMouseCursorPosition(pin)
-    CGAssociateMouseAndMouseCursorPosition(0)
-    keepCursorHidden()
-}
-pointerWatchdog.tolerance = 0.05
 
 // Terminate cleanly on SIGTERM/SIGINT (pkill during an install, Ctrl-C from a
 // terminal, Activity Monitor). Without this the process dies while the cursor is

@@ -346,6 +346,16 @@ Glide is frontmost instead of forwarding it to Linux.
 - `position()` only acts when `absdev` exists; `--no-abs` removes absolute support
   and makes the sender fall back to relative motion.
 - `handle_line` handles `M`, `P <seq> <x> <y>`, `P <x> <y>`, `K`, `S`, `R`, `C`.
+  The live TCP loop (`handle_lines`) works on bytes and coalesces consecutive
+  absolute `P` positions within one socket read to the newest accepted one
+  (absolute motion is idempotent; a non-motion event flushes the pending
+  position first so clicks/keys land in order). Reports are queued per
+  contiguous device run and written in ≤8 KiB batches; `MotionState.lock`
+  serialises TCP batches against the UDP thread so an older TCP position can
+  never overwrite a newer datagram. `--dry-run` bypasses all coalescing so it
+  still prints one line per input event. UDP drains an already-queued burst
+  and applies only the newest position (single isolated packets skip the
+  drain via a 1 ms burst check).
 - `MotionState` drops out-of-order motion (wraparound-safe comparison).
 - Per-connection keepalive (TCP_KEEPIDLE 15, KEEPINTVL 5, KEEPCNT 3) so a sleeping
   laptop doesn't leave a half-open client blocking the single slot.
@@ -360,6 +370,11 @@ The systemd/udev/desktop-menu contract lives in the **module docstring** of
 `Restart=on-failure`; udev rule gives the `input` group rw on `/dev/uinput`; never
 run as root. The desktop menu reads `~/.config/glide/pairing-code` and maps
 actions to `systemctl --user` commands listed there.
+- Keep receiver startup imports lean: no `hashlib`/`secrets`/`shutil`/`argparse`/
+  top-level `subprocess` (handshake HMAC-SHA256 is pure Python; `wl-clipboard`
+  lookup is `_which`; CLI parsing is manual; `subprocess` is imported only by
+  the clipboard threads). Measured ~5.5 MB lower RSS and ~15 ms faster startup
+  on the benchmark host; must not silently regress via a convenience import.
 
 ---
 
