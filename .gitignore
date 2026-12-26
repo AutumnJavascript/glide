@@ -6,8 +6,9 @@ sender
 __pycache__/
 *.pyc
 
-# local snapshots kept on disk, not in history
+# local snapshots and personal run notes kept on disk, not in history
 backup/
+d.md
 
 # macOS
 .DS_Store

@@ -3,6 +3,10 @@
 keeps the clipboard in sync both ways. Works on Wayland (labwc) and X11.
 Stdlib only; clipboard sync additionally needs wl-clipboard.
 
+READ FIRST: AGENTS.md in this repo is the agent brief (architecture, protocol,
+traps). The SETUP CONTRACT below is the authority for udev, systemd and the
+desktop-menu integration.
+
 Run:   python3 receiver.py                     # device pairing (recommended)
        python3 receiver.py --token secret      # legacy shared token
 Test:  python3 receiver.py --dry-run           # prints events, touches nothing
@@ -471,7 +475,9 @@ class Pairing:
         return os.path.expanduser("~/.config/glide/pairing-code")
 
     def new_code(self, minutes=10):
-        self.code = "%06d" % secrets.randbelow(1_000_000)
+        # No leading zero: a code shown or copied without it (a 6-digit code
+        # formatted as a number by a menu, or typed by hand) would be a mismatch.
+        self.code = str(secrets.randbelow(900_000) + 100_000)
         self.expires = time.time() + minutes * 60
         # Published for the desktop menu; it shows the code while it is fresh.
         try:
@@ -497,8 +503,18 @@ class Pairing:
         return bool(self.code) and time.time() < self.expires
 
     def verify(self, nonce, response):
-        if self.code_valid() and hmac.compare_digest(response, hmac_hex(self.code, nonce)):
-            return "pair"
+        if self.code_valid():
+            candidates = [self.code]
+            # Also accept the code typed without a leading zero, for codes left
+            # over from an older version that could generate one.
+            try:
+                if len(self.code) == 6 and self.code.startswith("0"):
+                    candidates.append(str(int(self.code)))
+            except ValueError:
+                pass
+            for cand in candidates:
+                if hmac.compare_digest(response, hmac_hex(cand, nonce)):
+                    return "pair"
         for key in self.devices.values():
             if hmac.compare_digest(response, hmac_hex(key, nonce)):
                 return "key"
@@ -599,6 +615,14 @@ def serve(out, clip, host, port, token, pairing):
     while True:
         conn, addr = srv.accept()
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # A laptop that sleeps or changes Tailscale paths can leave a half-open
+        # connection behind. Without keepalive the kernel may keep it forever,
+        # and since this server handles one client at a time, every new
+        # connection then sits in the backlog unanswered ("busy" from the Mac).
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, value in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                conn.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
         print("connection from", addr[0])
         try:
             handle_client(conn, out, clip, token, pairing)

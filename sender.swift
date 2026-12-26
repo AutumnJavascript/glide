@@ -1,5 +1,9 @@
 // macOS sender + menu bar app.
 //
+// READ FIRST: AGENTS.md in this repo explains the pointer-freeze invariants,
+// the protocol, and the traps that have already been fixed. Read it before
+// changing the event tap, the handoff logic or the connection code.
+//
 // Build:  ./build.sh                  (builds ./sender and Glide.app)
 // Run:    open Glide.app              (menu bar icon; first run asks for permission)
 //         ./sender <host> <port> <token> [options]   (same app, from a terminal)
@@ -31,6 +35,7 @@
 //
 // Hotkeys:   Ctrl+Option+Cmd+L      toggle control Mac <-> Linux
 //            Ctrl+Option+Cmd+Esc    quit
+//            Cmd+Q                  quit when Glide itself is focused
 //
 // Needs Input Monitoring + Accessibility for the terminal app you run it from.
 
@@ -74,6 +79,10 @@ func loadConfig() -> [String: Any] {
 
 /// False once the link is closed, either by the menu or by the peer hanging up.
 var linkOpen = false
+/// True while a connect attempt is in flight. The attempt runs off the main
+/// thread, so the menu and pointer stay responsive even against a dead or
+/// wedged receiver. Also keeps a second click from starting a competing dial.
+var reconnecting = false
 /// Bumped for every connection, so a reader thread from an old link cannot
 /// report the new one as lost.
 var linkGeneration = 0
@@ -118,10 +127,9 @@ func askForPairingCode() -> String? {
     let alert = NSAlert()
     alert.messageText = "Pair with the Linux machine"
     alert.informativeText = "Type the 6-digit PAIRING CODE from the Linux machine.\n\n"
-        + "It is printed at receiver startup and expires after 10 minutes. If you are not sure "
-        + "which one is current, restart the receiver and read the new one:\n\n"
-        + "systemctl --user restart glide\n"
-        + "journalctl --user -u glide -n 20 | grep PAIRING"
+        + "It expires after 10 minutes and a receiver restart issues a new one. The current "
+        + "code is in ~/.config/glide/pairing-code; or read the newest one with:\n\n"
+        + "journalctl --user -u glide -n 20 | grep PAIRING | tail -1"
     alert.addButton(withTitle: "Pair")
     alert.addButton(withTitle: "Cancel")
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
@@ -130,7 +138,8 @@ func askForPairingCode() -> String? {
     app.activate(ignoringOtherApps: true)
     alert.window.initialFirstResponder = field
     guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-    return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Strip spaces someone adds while reading it out, e.g. "123 456".
+    return field.stringValue.filter { !$0.isWhitespace }
 }
 
 /// Fatal setup error: always on stderr, plus a dialog when there is no terminal
@@ -152,7 +161,12 @@ func fatal(_ title: String, _ body: String) -> Never {
 /// First-run setup for the .app: there is no terminal to type a command into,
 /// so ask for the three values directly and remember them.
 func promptForConfig() -> (host: String, port: String, token: String)? {
-    var hostText = "", portText = "24800", tokenText = ""
+    // Prefill from what is already saved, so this dialog is an edit and not a
+    // retype-everything-every-time form.
+    let saved = loadConfig()
+    var hostText = stringField(saved["host"]) ?? ""
+    var portText = stringField(saved["port"]) ?? "24800"
+    var tokenText = stringField(saved["token"]) ?? ""
     var badAttempt = false
     while true {
         let alert = NSAlert()
@@ -289,6 +303,22 @@ var hideCursor = !args.contains("--no-hide-cursor")
 // that lacks the absolute pointer. Reconnect restores these.
 let wantAbsMotion = absMotion
 let wantUseUDP = useUDP
+
+// --cmd-super: send Command as the Super/Windows key (KEY_LEFTMETA) instead of
+// Ctrl, so Super-based window-manager shortcuts (Omarchy/Hyprland) can be driven
+// from a Mac keyboard. Off by default because Cmd+C/Cmd+V would become Super+C.
+var cmdAsSuper = args.contains("--cmd-super")
+
+func setCmdAsSuper(_ on: Bool) {
+    cmdAsSuper = on
+    if on {
+        if !args.contains("--cmd-super") { args.append("--cmd-super") }
+    } else {
+        args.removeAll { $0 == "--cmd-super" }
+    }
+    patchConfig { $0["options"] = persistedOptions() }
+    logLine("command sends super: \(on ? "on" : "off")")
+}
 // Where the Linux cursor is parked when control returns to the Mac, in Linux pixels.
 // Pick a spot with no tabs or buttons under it, e.g. --park 1400,880
 let parkParts = opt("--park", "").split(separator: ",").compactMap { Double($0) }
@@ -306,7 +336,21 @@ let unacceleratedY = CGEventField(rawValue: 171)!
 
 // MARK: - networking
 
-func connectTCP(host: String, port: String) -> Int32? {
+/// Bounds a blocking read. Used for the handshake, where a receiver that
+/// accepts the connection but never sends CHALLENGE would otherwise wait
+/// forever. Pass 0 for the live link: its reader thread must block normally.
+func setReadTimeout(_ fd: Int32, _ seconds: Double) {
+    var tv = timeval()
+    tv.tv_sec = Int(seconds)
+    tv.tv_usec = __darwin_suseconds_t((seconds - Double(Int(seconds))) * 1_000_000)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+}
+
+/// Connects with a deadline. A plain blocking connect() inherits the kernel's
+/// TCP retry window, which is over a minute on a dead tailnet path. Because
+/// reconnecting is a menu action, that used to freeze the menu bar for exactly
+/// that long.
+func connectTCP(host: String, port: String, timeout: Double = 4.0) -> Int32? {
     var hints = addrinfo()
     hints.ai_socktype = SOCK_STREAM
     var res: UnsafeMutablePointer<addrinfo>?
@@ -314,10 +358,24 @@ func connectTCP(host: String, port: String) -> Int32? {
     defer { freeaddrinfo(res) }
     let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
     guard fd >= 0 else { return nil }
-    guard connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0 else {
+
+    let flags = fcntl(fd, F_GETFL, 0)
+    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    var connected = connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen) == 0
+    if !connected && errno == EINPROGRESS {
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        if poll(&pfd, 1, Int32(timeout * 1000)) > 0 {
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+            connected = (err == 0)
+        }
+    }
+    guard connected else {
         close(fd)
         return nil
     }
+    _ = fcntl(fd, F_SETFL, flags)
     var one: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
     return fd
@@ -418,6 +476,10 @@ func send(_ s: String) {
     }
     sendPending += 1
     sendLock.unlock()
+    // Remember which link this write belongs to. A write that was queued just
+    // before a reconnect must not report the *new* connection as dead when it
+    // fails against the closed socket.
+    let generation = linkGeneration
     sendQueue.async {
         let bytes = Array(line.utf8)
         let n = bytes.withUnsafeBytes { write(sock, $0.baseAddress, bytes.count) }
@@ -425,7 +487,7 @@ func send(_ s: String) {
         if n < 0 {
             // The peer went away. Do not kill the app: hand the pointer back and
             // leave a Reconnect item in the menu.
-            DispatchQueue.main.async { linkLost() }
+            DispatchQueue.main.async { linkLost(generation: generation) }
         }
     }
 }
@@ -543,6 +605,14 @@ func askToRetry(_ title: String, _ body: String) -> Bool {
     return a.runModal() == .alertFirstButtonReturn
 }
 
+/// Runs AppKit work on the main thread. The connect attempt itself runs on a
+/// background queue so a stalled receiver cannot freeze the menu bar, but the
+/// pairing dialog and result alerts still belong on the main thread.
+func onMain<T>(_ body: () -> T) -> T {
+    if Thread.isMainThread { return body() }
+    return DispatchQueue.main.sync(execute: body)
+}
+
 func randomHex(_ bytes: Int) -> String {
     var out = ""
     for _ in 0..<bytes { out += String(format: "%02x", UInt8.random(in: 0...255)) }
@@ -560,19 +630,33 @@ func establish(promptForCode: Bool) -> ConnectResult {
         close(fd); sock = -1
         return .failed("socket error")
     }
+    // A receiver can accept the TCP connection and then not speak (another
+    // client attached, or a wedged process). Without this, the challenge read
+    // would wait forever.
+    setReadTimeout(fd, 5)
     func abort(_ why: String) -> ConnectResult {
         logLine(why)
         fclose(fp)
         sock = -1
         return .failed(why)
     }
-    guard let challenge = readLine(fp), challenge.hasPrefix("CHALLENGE ") else {
+    errno = 0
+    guard let challenge = readLine(fp) else {
+        let timedOut = (errno == EAGAIN || errno == EWOULDBLOCK)
+        return abort(timedOut
+            ? "\(args[1]) accepted the connection but did not answer in time. "
+            + "The receiver may still be attached to an old client; restart it with "
+            + "`systemctl --user restart glide` on the Linux machine, then try again."
+            : "\(args[1]) did not answer with a Glide handshake")
+    }
+    guard challenge.hasPrefix("CHALLENGE ") else {
         return abort("\(args[1]) did not answer with a Glide handshake")
     }
     let chParts = challenge.split(separator: " ")
     guard chParts.count >= 2 else { return abort("malformed challenge") }
     let nonce = String(chParts[1])
     let authMode = chParts.count > 2 ? String(chParts[2]) : "token"
+    logLine("handshake with \(args[1]): \(authMode) mode")
 
     func authResponse(_ secret: String) -> String {
         let mac = HMAC<SHA256>.authenticationCode(for: Data(nonce.utf8),
@@ -597,10 +681,22 @@ func establish(promptForCode: Bool) -> ConnectResult {
         guard promptForCode || !given.isEmpty else {
             return abort("\(args[1]) needs pairing; choose it from the Linux machine menu")
         }
-        let code = given.isEmpty ? (askForPairingCode() ?? "") : given
+        let code = given.isEmpty ? (onMain { askForPairingCode() } ?? "") : given
         guard !code.isEmpty else { return abort("pairing cancelled") }
         guard sendSync("AUTH " + authResponse(code)) else { return abort("send failed") }
-        let paired = readLine(fp) ?? ""
+        errno = 0
+        let pairedReply = readLine(fp)
+        if pairedReply == nil && (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // We authenticated, then the receiver went quiet for the whole 5 s
+            // read timeout. Current receiver.py acknowledges PAIRED first;
+            // old copies waited for KEY before acknowledging, so each side
+            // waited for the other and the Mac hung up without sending a key.
+            return abort("\(args[1]) accepted the code but did not answer (5 s timeout). "
+                       + "It is likely running an older receiver.py that waits for the KEY "
+                       + "before sending PAIRED. Update receiver.py on the Linux machine "
+                       + "and restart the receiver.")
+        }
+        let paired = pairedReply ?? ""
         guard paired == "PAIRED" else {
             logLine("pairing code rejected")
             fclose(fp)
@@ -616,7 +712,20 @@ func establish(promptForCode: Bool) -> ConnectResult {
     }
 
     let okLine = readLine(fp) ?? ""
-    guard okLine.hasPrefix("OK") else { return abort("authentication failed") }
+    guard okLine.hasPrefix("OK") else {
+        logLine("auth rejected in \(authMode) mode against \(args[1])")
+        if authMode == "token" {
+            return abort("The Linux machine rejected the saved token. If it is a new machine, "
+                       + "either run receiver.py there without --token (pairing mode) and pick it "
+                       + "from the Linux machine menu, or give its token via Connect to host….")
+        }
+        if authMode == "key" {
+            return abort("The Linux machine does not recognise this Mac's device key. It may have "
+                       + "been reset or re-paired: run receiver.py --pair-new there, then use "
+                       + "Forget pairing and pick the machine again.")
+        }
+        return abort("authentication failed")
+    }
     let receiverHasAbs = okLine.split(separator: " ").contains("abs")
     if okLine.contains("udp=") { seqP = true }
     if absMotion && !receiverHasAbs {
@@ -643,64 +752,85 @@ func establish(promptForCode: Bool) -> ConnectResult {
 
     linkGeneration += 1
     let generation = linkGeneration
+    // The handshake is done; let the reader block normally from here on.
+    setReadTimeout(fd, 0)
     linkOpen = true
     logLine("connected to \(args[1])")
     DispatchQueue.global().async {
         while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
         fclose(fp)   // the reader owns the FILE now
         DispatchQueue.main.async {
-            if generation == linkGeneration { linkLost() }
+            if generation == linkGeneration { linkLost(generation: generation) }
         }
     }
     return .ok
 }
 
 /// Tears the current link down and dials again without relaunching, so the menu
-/// bar icon never blinks out.
+/// bar icon never blinks out. The dial and handshake run off the main thread:
+/// a dead receiver used to freeze the menu (and the pointer) for the kernel's
+/// TCP timeout.
 func reconnectNow(prompt: Bool = true) {
-    var attempts = 0
-    while true {
-        linkOpen = false
-        if sock >= 0 { shutdown(sock, SHUT_RDWR); sock = -1 }
-        if udpSock >= 0 { close(udpSock); udpSock = -1 }
-        seqP = false
-        lastSentX = Int.min; lastSentY = Int.min
-        absMotion = wantAbsMotion
-        useUDP = wantUseUDP
+    guard !reconnecting else { return }
+    reconnecting = true
 
-        switch establish(promptForCode: prompt) {
-        case .ok:
-            menuBar?.refresh()
-            return
-        case .badCode:
-            attempts += 1
-            guard prompt, attempts < 4,
-                  askToRetry("Pairing code rejected",
-                             "The Linux machine did not accept that code.\n\n"
-                           + "Codes are one-time and expire after 10 minutes. Restart the receiver "
-                           + "for a fresh one, then read it with:\n\n"
-                           + "journalctl --user -u glide -n 20 | grep PAIRING")
-            else {
-                if prompt { warnUser("Not connected", "Pairing was not completed.") }
-                menuBar?.refresh()
-                return
+    // Hand control back before touching the socket. If the attempt fails, the
+    // Mac must not be left frozen with its pointer captured and no link to
+    // forward to.
+    if remote { leaveRemote(to: nil) }
+    linkOpen = false
+    if sock >= 0 { shutdown(sock, SHUT_RDWR); sock = -1 }
+    if udpSock >= 0 { close(udpSock); udpSock = -1 }
+    seqP = false
+    lastSentX = Int.min; lastSentY = Int.min
+    absMotion = wantAbsMotion
+    useUDP = wantUseUDP
+    restorePointer()
+    menuBar?.refresh()
+
+    DispatchQueue.global(qos: .userInitiated).async {
+        var attempts = 0
+        while true {
+            let result = establish(promptForCode: prompt)
+            var retry = false
+            DispatchQueue.main.sync {
+                switch result {
+                case .ok:
+                    reconnecting = false
+                    menuBar?.refresh()
+                case .badCode:
+                    attempts += 1
+                    retry = prompt && attempts < 4
+                        && askToRetry("Pairing code rejected",
+                                      "The Linux machine did not accept that code.\n\n"
+                                    + "Codes are one-time, expire after 10 minutes, and a receiver restart "
+                                    + "issues a new one. Read the current code on the Linux machine with:\n\n"
+                                    + "cat ~/.config/glide/pairing-code\n"
+                                    + "journalctl --user -u glide -n 20 | grep PAIRING | tail -1")
+                    if !retry {
+                        if prompt { warnUser("Not connected", "Pairing was not completed.") }
+                        reconnecting = false
+                        menuBar?.refresh()
+                    }
+                case .failed(let why):
+                    if prompt { warnUser("Could not connect", why) }
+                    reconnecting = false
+                    menuBar?.refresh()
+                }
             }
-        case .failed(let why):
-            if prompt { warnUser("Could not connect", why) }
-            menuBar?.refresh()
-            return
+            if !retry { return }
         }
     }
 }
 
 // Launch connects only when it can do so without asking. A receiver that wants a
 // pairing code is left for the menu, so no dialog appears before a machine has
-// been chosen.
+// been chosen. The attempt itself is started after the menu bar exists (see the
+// bottom of the file), so a slow host cannot delay the icon appearing.
 let pairNowFlag = (loadConfig()["pairNow"] as? Bool) ?? false
 if pairNowFlag { patchConfig { $0["pairNow"] = false } }
-if !args.contains("--choose") {
-    _ = establish(promptForCode: pairNowFlag || !opt("--code", "").isEmpty)
-}
+let launchPrompt = pairNowFlag || !opt("--code", "").isEmpty
+let shouldConnectAtLaunch = !args.contains("--choose")
 
 // Filled in once the event tap is live; nil until the menu bar item is built.
 var menuBar: MenuBar?
@@ -725,9 +855,12 @@ func handleIncoming(_ line: String) {
 }
 
 /// The peer closed the connection (or we did). Hand the pointer back and keep
-/// running, so reconnecting does not mean relaunching.
-func linkLost() {
+/// running, so reconnecting does not mean relaunching. A caller may pass the
+/// generation it was working on, so a write error from an already-replaced
+/// link cannot tear down the new one.
+func linkLost(generation: Int? = nil) {
     guard linkOpen else { return }
+    if let g = generation, g != linkGeneration { return }
     linkOpen = false          // first, so leaveRemote's sends are dropped
     if remote { leaveRemote(to: nil) }
     restorePointer()
@@ -778,6 +911,17 @@ let keyMap: [Int64: Int] = [
     123: 105, 124: 106, 125: 108, 126: 103,
     117: 111, 115: 102, 119: 107, 116: 104, 121: 109,
 ]
+
+/// Resolves a macOS virtual keycode to the Linux evdev code to send.
+/// With --cmd-super both Command keys become Meta (Super); everything else
+/// uses the static table above.
+func evdevKey(_ code: Int64) -> Int? {
+    if cmdAsSuper {
+        if code == 55 { return 125 }   // left Command  -> KEY_LEFTMETA
+        if code == 54 { return 126 }   // right Command -> KEY_RIGHTMETA
+    }
+    return keyMap[code]
+}
 
 let modFlag: [Int64: CGEventFlags] = [
     54: .maskCommand, 55: .maskCommand, 56: .maskShift, 60: .maskShift,
@@ -1096,6 +1240,10 @@ var lastScan = Date.distantPast
 /// Scans the tailnet. On completion `onDone` runs on the main thread so an open
 /// menu can be repopulated in place.
 func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
+    // A probe is a real client as far as the receiver is concerned, and it only
+    // serves one at a time. Probing while a connect is in flight can steal the
+    // handshake or make the receiver look busy.
+    guard !reconnecting else { onDone?(); return }
     guard !discoveryRunning, let tool = tailscalePath() else { return }
     guard force || Date().timeIntervalSince(lastScan) > 1 else { onDone?(); return }
     discoveryRunning = true
@@ -1136,6 +1284,73 @@ func refreshDevices(force: Bool = false, onDone: (() -> Void)? = nil) {
 
 // MARK: - menu bar
 
+/// The status glyph: two little displays, laid out the same way as the screens
+/// themselves. Whichever machine owns the pointer is filled in, so a glance
+/// says "the pointer is over there" before the tooltip is read. The glyph is a
+/// template image, so the menu bar supplies its own light/dark ink; the state
+/// change is the fill, not a loud tint.
+func statusIcon(connected: Bool, remote: Bool, edge: Edge) -> NSImage {
+    let size = NSSize(width: 22, height: 18)
+    let image = NSImage(size: size, flipped: false) { _ in
+        NSColor.black.setFill()
+        NSColor.black.setStroke()
+
+        let vertical = (edge == .top || edge == .bottom)
+        let paneW: CGFloat = vertical ? 10.6 : 8.6
+        let paneH: CGFloat = vertical ? 4.9 : 6.4
+        let gap: CGFloat = vertical ? 1.8 : 2.4
+        let totalW = vertical ? paneW : paneW * 2 + gap
+        let totalH = vertical ? paneH * 2 + gap : paneH
+        let x0 = (size.width - totalW) / 2
+        let y0 = (size.height - totalH) / 2 + 1.6
+
+        // This Mac's screen first; the Linux one sits on the chosen side.
+        let mac: NSRect, linux: NSRect
+        if vertical {
+            let linuxBelow = (edge == .bottom)
+            mac = NSRect(x: x0, y: linuxBelow ? y0 + paneH + gap : y0,
+                         width: paneW, height: paneH)
+            linux = NSRect(x: x0, y: linuxBelow ? y0 : y0 + paneH + gap,
+                           width: paneW, height: paneH)
+        } else {
+            let linuxRight = (edge == .right)
+            mac = NSRect(x: linuxRight ? x0 : x0 + paneW + gap, y: y0,
+                         width: paneW, height: paneH)
+            linux = NSRect(x: linuxRight ? x0 + paneW + gap : x0, y: y0,
+                           width: paneW, height: paneH)
+        }
+
+        func drawPane(_ r: NSRect, filled: Bool) {
+            let p = NSBezierPath(roundedRect: r, xRadius: 1.7, yRadius: 1.7)
+            p.lineWidth = 1.25
+            filled ? p.fill() : p.stroke()
+        }
+        drawPane(mac, filled: connected && !remote)
+        drawPane(linux, filled: connected && remote)
+
+        // A pointer resting just below the shared edge. It makes the glyph read
+        // as "the cursor moves between screens" rather than as two generic
+        // displays, and it disappears when there is no link to move across.
+        guard connected else { return true }
+        let arrow: [(CGFloat, CGFloat)] = [
+            (0, 0), (0, 9), (2.1, 7.2), (3.6, 10.7), (5, 10.1), (3.5, 6.7), (5.9, 6.7),
+        ]
+        let s: CGFloat = vertical ? 0.44 : 0.48
+        let origin = NSPoint(x: vertical ? x0 + totalW + 1.6 : (size.width - 5.9 * s) / 2,
+                             y: vertical ? y0 + totalH / 2 : y0 - 1.1)
+        let pointer = NSBezierPath()
+        for (i, p) in arrow.enumerated() {
+            let q = NSPoint(x: origin.x + p.0 * s, y: origin.y - p.1 * s)
+            if i == 0 { pointer.move(to: q) } else { pointer.line(to: q) }
+        }
+        pointer.close()
+        pointer.fill()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 /// Status item + menu. The menu is rebuilt every time it opens (see
 /// `menuNeedsUpdate`) so it always reflects live state, and the icon is
 /// refreshed immediately on a handoff so the menu bar shows who owns the pointer.
@@ -1160,20 +1375,44 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false   // we set isEnabled explicitly on the info rows
         item.menu = menu
         item.button?.imagePosition = .imageOnly
+        installMainMenu()
         refresh()
+    }
+
+    /// An accessory app still answers the standard Quit key equivalent only if
+    /// it has a main menu to route ⌘Q to. Without this, ⌘Q while Glide is
+    /// focused (its menu open or a dialog up) did nothing at all.
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu(title: "Glide")
+        let quitItem = NSMenuItem(title: "Quit Glide", action: #selector(quit), keyEquivalent: "q")
+        quitItem.keyEquivalentModifierMask = [.command]
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appItem.submenu = appMenu
+        NSApp.mainMenu = mainMenu
     }
 
     func refresh() {
         guard let button = item.button else { return }
-        let symbol = !linkOpen ? "wifi.slash"
-                   : remote ? "cursorarrow.motionlines" : "cursorarrow"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Glide")
-        image?.isTemplate = true
-        button.image = image
+        let icon = statusIcon(connected: linkOpen, remote: remote, edge: edge)
+        icon.accessibilityDescription = needsPermission ? "Glide needs permission"
+            : reconnecting ? "Glide reconnecting"
+            : !linkOpen ? "Glide disconnected"
+            : remote ? "Glide: Linux has the pointer"
+            : "Glide: this Mac has the pointer"
+        button.image = icon
+        // The filled pane already says who owns the pointer. Keep the ink
+        // monochrome on purpose: tinting the whole glyph blue on every handoff
+        // is far louder than the state is worth.
         button.contentTintColor = needsPermission ? .systemOrange
-                               : remote ? .controlAccentColor : nil
+                               : !linkOpen ? .secondaryLabelColor : nil
         button.toolTip = needsPermission
             ? "Glide needs Input Monitoring and Accessibility permission — click to fix"
+            : reconnecting
+            ? "Glide — reconnecting to the Linux machine…"
             : !linkOpen
             ? "Glide — disconnected from the Linux machine"
             : remote
@@ -1213,12 +1452,13 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 row.target = self
                 row.representedObject = host
                 row.state = (host == args[1]) ? .on : .off
-                if mode == "offline" || mode == "current" { row.isEnabled = false }
+                if mode == "offline" || mode == "current" || reconnecting { row.isEnabled = false }
                 devicesMenu.addItem(row)
             }
         }
         devicesMenu.addItem(.separator())
-        add(to: devicesMenu, "Connect to host…", #selector(askForHost))
+        let hostItem = add(to: devicesMenu, "Connect to host…", #selector(askForHost))
+        hostItem.isEnabled = !reconnecting
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -1236,11 +1476,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
             add(to: menu, "Open Accessibility settings…", #selector(openAccessibility))
             menu.addItem(.separator())
             add(to: menu, "Restart Glide", #selector(restart))
-            add(to: menu, "Quit Glide", #selector(quit))
+            add(to: menu, "Quit Glide", #selector(quit), key: "q")
             return
         }
 
-        let status = NSMenuItem(title: remote ? "Controlling Linux"
+        let status = NSMenuItem(title: reconnecting ? "Connecting…"
+                                        : remote ? "Controlling Linux"
                                         : (linkOpen ? "Controlling this Mac" : "Disconnected"),
                                 action: nil, keyEquivalent: "")
         status.isEnabled = false
@@ -1255,7 +1496,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 add(to: menu, "Forget pairing", #selector(forgetPairing))
             }
         } else {
-            add(to: menu, "Reconnect", #selector(doReconnect))
+            let reconnect = add(to: menu, reconnecting ? "Connecting…" : "Reconnect",
+                                #selector(doReconnect))
+            reconnect.isEnabled = !reconnecting
         }
 
         let devicesItem = NSMenuItem(title: "Linux machine", action: nil, keyEquivalent: "")
@@ -1280,6 +1523,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
         edgeItem.submenu = edgeMenu
         menu.addItem(edgeItem)
+
+        // Opt-in: lets a Mac keyboard drive Super-based window-manager shortcuts.
+        let superItem = add(to: menu, "Command sends Super", #selector(toggleCmdSuper))
+        superItem.state = cmdAsSuper ? .on : .off
 
         let speedItem = NSMenuItem(title: String(format: "Pointer speed %.2f×", speed),
                                    action: nil, keyEquivalent: "")
@@ -1313,7 +1560,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(info)
         menu.addItem(.separator())
 
-        add(to: menu, "Quit Glide", #selector(quit))
+        add(to: menu, "Quit Glide", #selector(quit), key: "q")
         layoutSpeedSlider()
     }
 
@@ -1332,8 +1579,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     @discardableResult
-    private func add(to: NSMenu, _ title: String, _ action: Selector) -> NSMenuItem {
-        let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    private func add(to: NSMenu, _ title: String, _ action: Selector,
+                     key: String = "") -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty { mi.keyEquivalentModifierMask = [.command] }
         mi.target = self
         to.addItem(mi)
         return mi
@@ -1372,8 +1621,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         refresh()
     }
 
-    /// Reconnecting is a relaunch: it is the only clean way to rebuild the
-    /// socket and handshake state, and it keeps the menu bar item in place.
+    /// Rebuilds the socket and handshake in place, without touching the menu
+    /// bar item. The dial itself runs off the main thread.
     @objc private func doReconnect() {
         reconnectNow()
         refresh()
@@ -1408,6 +1657,11 @@ final class MenuBar: NSObject, NSMenuDelegate {
         args[2] = cfg.port
         args[3] = cfg.token
         reconnectNow()
+        refresh()
+    }
+
+    @objc private func toggleCmdSuper() {
+        setCmdAsSuper(!cmdAsSuper)
         refresh()
     }
 
@@ -1571,6 +1825,15 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
             }
             return nil
         }
+        // Standard ⌘Q while Glide itself is focused (status menu open or a
+        // dialog up): let AppKit's main menu handle it instead of forwarding it
+        // to Linux. Only when another app is frontmost does remote mode keep
+        // swallowing it for the Linux side.
+        if code == 12, type == .keyDown,
+           event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]) == .maskCommand,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+            return pass
+        }
         // Ctrl+Opt+Cmd+= / - adjusts pointer gain live, so speed can be dialled
         // in while moving the cursor instead of restarting with a new --speed.
         if combo && (code == 24 || code == 27) {
@@ -1583,17 +1846,21 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
             return nil
         }
         guard remote else { return pass }
-        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0, let ev = keyMap[code] {
+        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0, let ev = evdevKey(code) {
+            let down = (type == .keyDown)
             flushMotion()
-            send("K \(ev) \(type == .keyDown ? 1 : 0)")
+            logLine("key mac=\(code) ev=\(ev) \(down ? "down" : "up") alt=\(event.flags.contains(.maskAlternate)) shift=\(event.flags.contains(.maskShift))")
+            send("K \(ev) \(down ? 1 : 0)")
         }
         return nil
 
     case .flagsChanged:
         // forwarded but never swallowed, so the Mac can't be left with a stuck modifier
         let code = event.getIntegerValueField(.keyboardEventKeycode)
-        if remote, let flag = modFlag[code], let ev = keyMap[code] {
-            send("K \(ev) \(event.flags.contains(flag) ? 1 : 0)")
+        if remote, let flag = modFlag[code], let ev = evdevKey(code) {
+            let down = event.flags.contains(flag)
+            logLine("mod mac=\(code) ev=\(ev) \(down ? "down" : "up")")
+            send("K \(ev) \(down ? 1 : 0)")
         }
         return pass
 
@@ -1682,5 +1949,9 @@ for sig in [SIGTERM, SIGINT] {
     signalSources.append(src)
 }
 
-logLine("Glide is in the menu bar. Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative")\(udpSock >= 0 ? "+udp" : ""). Menu icon or Ctrl+Opt+Cmd+L to switch. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc or the menu.")
+// Start the first connection only now that the menu bar exists. A dead or
+// wedged receiver then delays the connection, not the icon appearing.
+if shouldConnectAtLaunch { reconnectNow(prompt: launchPrompt) }
+
+logLine("Glide is in the menu bar. Linux is on the \(edge.rawValue) of this screen (\(Int(W))x\(Int(H))), speed \(String(format: "%.2f", speed))x, batch \(Int(batchMs))ms, motion \(absMotion ? "absolute" : "relative")\(udpSock >= 0 ? "+udp" : ""), Cmd=\(cmdAsSuper ? "Super" : "Ctrl"). Menu icon or Ctrl+Opt+Cmd+L to switch. Speed: Ctrl+Opt+Cmd+= / -. Quit: Ctrl+Opt+Cmd+Esc or the menu.")
 app.run()
