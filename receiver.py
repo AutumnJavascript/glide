@@ -121,6 +121,10 @@ ABS_MAX = 32767
 BTN_CODES = (0x110, 0x111, 0x112)  # left, right, middle
 MAX_CLIP = 500_000  # bytes
 MAX_CLIP_B64 = 4 * ((MAX_CLIP + 2) // 3)  # base64 chars for MAX_CLIP bytes
+# Largest valid wire line is "C " + base64(500,000 bytes) = 666,670 bytes
+# (before the newline). Allow headroom, but cap an unterminated line so a
+# lost or hostile peer that never sends '\n' cannot grow memory without bound.
+MAX_LINE = 1 << 20  # bytes
 
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
@@ -1131,6 +1135,25 @@ def hmac_hex(secret, nonce):
     return _sha256(opad + _sha256(ipad + nonce.encode())).hex()
 
 
+# Pure-Python HMAC costs ~0.9 ms per key, which is fine for the usual one or
+# two paired devices and keeps hashlib/OpenSSL (lazy import below, ~5 ms and
+# several MB RSS) out of normal startup. A large paired-device set makes scanning
+# all keys in pure Python cost tens to thousands of ms per handshake; from
+# this many devices on, lazily load hashlib/hmac once and use native SHA-256.
+_FAST_HMAC_MIN_DEVICES = 8
+_native_hmac = None
+
+
+def _native_hmac_modules():
+    global _native_hmac
+    mods = _native_hmac
+    if mods is None:
+        import hashlib
+        import hmac
+        mods = _native_hmac = (hashlib, hmac)
+    return mods
+
+
 class Pairing:
     """Device pairing.
 
@@ -1196,20 +1219,41 @@ class Pairing:
         return bool(self.code) and time.time() < self.expires
 
     def verify(self, nonce, response):
+        if len(self.devices) < _FAST_HMAC_MIN_DEVICES:
+            # Small paired-device sets keep the original lean pure-Python path.
+            if self.code_valid():
+                candidates = [self.code]
+                # Also accept the code typed without a leading zero, for codes left
+                # over from an older version that could generate one.
+                try:
+                    if len(self.code) == 6 and self.code.startswith("0"):
+                        candidates.append(str(int(self.code)))
+                except ValueError:
+                    pass
+                for cand in candidates:
+                    if _compare_digest(response, hmac_hex(cand, nonce)):
+                        return "pair"
+            for key in self.devices.values():
+                if _compare_digest(response, hmac_hex(key, nonce)):
+                    return "key"
+            return None
+        hashlib, hmac = _native_hmac_modules()
+        nonce_b = nonce.encode()
+        response_b = response.encode("utf-8")
         if self.code_valid():
             candidates = [self.code]
-            # Also accept the code typed without a leading zero, for codes left
-            # over from an older version that could generate one.
             try:
                 if len(self.code) == 6 and self.code.startswith("0"):
                     candidates.append(str(int(self.code)))
             except ValueError:
                 pass
             for cand in candidates:
-                if _compare_digest(response, hmac_hex(cand, nonce)):
+                expected = hmac.new(cand.encode(), nonce_b, hashlib.sha256).hexdigest()
+                if hmac.compare_digest(response_b, expected.encode("ascii")):
                     return "pair"
         for key in self.devices.values():
-            if _compare_digest(response, hmac_hex(key, nonce)):
+            expected = hmac.new(key.encode(), nonce_b, hashlib.sha256).hexdigest()
+            if hmac.compare_digest(response_b, expected.encode("ascii")):
                 return "key"
         return None
 
@@ -1294,18 +1338,48 @@ def handle_client(conn, out, clip, token, pairing):
         # the buffer), so an isolated key is still replayed immediately. Each
         # chunk is processed in one pass: absolute positions coalesce and the
         # uinput reports are written per contiguous device run.
-        pending = b""
+        #
+        # Reassembly is O(n): once a partial line is pending it is kept in a
+        # bytearray, each read scans only the newly read chunk for '\n', and
+        # the buffer is only copied/split when a line actually completes.
+        pending = bytearray()
         while True:
             chunk = f.read1(16384)
             if not chunk:
                 break
-            data = pending + chunk
+            if not pending:
+                lines = chunk.split(b"\n")
+                tail = lines.pop()
+                if lines:
+                    handle_lines(out, clip, lines, motion)
+                if tail:
+                    if len(tail) > MAX_LINE:
+                        print("line too long, dropping connection")
+                        return
+                    pending.extend(tail)
+                continue
+            start = len(pending)
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                if start + len(chunk) > MAX_LINE:
+                    print("line too long, dropping connection")
+                    return
+                pending.extend(chunk)
+                continue
+            if start + nl > MAX_LINE:
+                print("line too long, dropping connection")
+                return
+            pending.extend(chunk)
+            data = bytes(pending)
             lines = data.split(b"\n")
-            pending = lines.pop()
+            tail = lines.pop()
+            pending.clear()
+            if tail:
+                pending.extend(tail)
             if lines:
                 handle_lines(out, clip, lines, motion, clip_sink)
         if pending:
-            handle_lines(out, clip, [pending], motion, clip_sink)
+            handle_lines(out, clip, [bytes(pending)], motion, clip_sink)
     except OSError:
         pass
     finally:
