@@ -474,6 +474,8 @@ func showPointer() {
 // crash or a dropped link leaves the Mac cursor disassociated (frozen) or hidden.
 func restorePointer() {
     stopPointerWatchdog()
+    stopEdgeMonitor()
+    setMouseTapEnabled(false)
     CGAssociateMouseAndMouseCursorPosition(1)
     showPointer()
 }
@@ -822,6 +824,9 @@ func establish(promptForCode: Bool) -> ConnectResult {
     setReadTimeout(fd, 0)
     linkOpen = true
     logLine("connected to \(args[1])")
+    DispatchQueue.main.async {
+        if linkOpen && !remote { startEdgeMonitor() }
+    }
     DispatchQueue.global().async {
         while let line = readLine(fp) { if useClipboard { handleIncoming(line) } }
         fclose(fp)   // the reader owns the FILE now
@@ -1115,7 +1120,12 @@ func sendPos() {
 func enterRemote(x: Double, y: Double) {
     pendDX = 0; pendDY = 0  // don't drag Mac-side leftovers onto the remote
     motionDirty = false
+    stopEdgeMonitor()
     remote = true
+    // Mouse events are only tapped while Linux owns the pointer or the cursor
+    // is near the configured edge. Enable the mouse tap before returning to
+    // the run loop so the very next move is captured.
+    setMouseTapEnabled(true)
     // Park the Mac cursor in the middle of the menu bar: nothing there highlights on
     // hover, and it avoids the Dock and screen corners (Hot Corners, Mission Control).
     pin = CGPoint(x: bounds.midX, y: bounds.minY + 12)
@@ -1139,6 +1149,7 @@ func leaveRemote(to p: CGPoint?) {
     if debug { print("leaving: est=(\(Int(rx)),\(Int(ry)))") }
     flushMotion()
     remote = false
+    setMouseTapEnabled(false)
     stopPointerWatchdog()
     remoteArmed = false
     // move the Linux cursor off whatever it was resting on, then release keys
@@ -1165,6 +1176,7 @@ func leaveRemote(to p: CGPoint?) {
         }
     }
     print("<- Mac")
+    if linkOpen { startEdgeMonitor() }
     menuBar?.refresh()
 }
 
@@ -1845,7 +1857,149 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
 // MARK: - event tap
 
-var tap: CFMachPort?
+// The mouse is tapped only while Linux owns the pointer, or while the cursor
+// is within `edgeArmMargin` of the configured edge. The rest of the time a
+// one-shot global mouse-moved monitor wakes the cursor poll, and the poll
+// returns to the zero-wakeup monitor once the pointer stops. A session event
+// tap gets a callback for every mouse move even when local mode only passes
+// the event through; on a 1000 Hz mouse that dominates the app's CPU. Polling
+// only while the pointer is moving still arms the raw tap before the edge is
+// reached, and the tap itself catches the actual outward movement.
+var keyTap: CFMachPort?
+var mouseTap: CFMachPort?
+var mouseTapEnabled = false
+var edgePollTimer: Timer?
+var edgeWakeMonitor: Any?
+var edgePollLast: CGPoint?
+var edgeIdleTicks = 0
+let edgeArmMargin: CGFloat = 100
+let edgeArmRelease: CGFloat = 124  // hysteresis so the tap does not flap at the boundary
+
+func setMouseTapEnabled(_ on: Bool) {
+    guard mouseTap != nil else { return }
+    if on == mouseTapEnabled { return }
+    mouseTapEnabled = on
+    CGEvent.tapEnable(tap: mouseTap!, enable: on)
+}
+
+func nearConfiguredEdge(_ loc: CGPoint, _ margin: CGFloat) -> Bool {
+    switch edge {
+    case .right:
+        return loc.x >= bounds.maxX - margin && loc.x <= bounds.maxX
+    case .left:
+        return loc.x <= bounds.minX + margin && loc.x >= bounds.minX
+    case .top:
+        return loc.y <= bounds.minY + margin && loc.y >= bounds.minY
+    case .bottom:
+        return loc.y >= bounds.maxY - margin && loc.y <= bounds.maxY
+    }
+}
+
+func removeEdgeWakeMonitor() {
+    if let m = edgeWakeMonitor {
+        NSEvent.removeMonitor(m)
+        edgeWakeMonitor = nil
+    }
+}
+
+func stopEdgePoll() {
+    edgePollTimer?.invalidate()
+    edgePollTimer = nil
+    edgePollLast = nil
+    edgeIdleTicks = 0
+}
+
+func installEdgeWakeMonitor() {
+    guard edgeWakeMonitor == nil, linkOpen, !remote,
+          keyTap != nil, mouseTap != nil, !mouseTapEnabled else { return }
+    edgeWakeMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { _ in
+        guard linkOpen, !remote, edgePollTimer == nil, !mouseTapEnabled else { return }
+        removeEdgeWakeMonitor()
+        startEdgeActivePoll()
+    }
+    // If global monitors are unavailable, fall back to the low-rate poll
+    // rather than losing edge crossings entirely.
+    if edgeWakeMonitor == nil { startEdgeActivePoll() }
+}
+
+func startEdgeActivePoll() {
+    guard linkOpen, !remote, keyTap != nil, mouseTap != nil, !mouseTapEnabled else { return }
+    if edgePollTimer != nil { return }
+    edgePollLast = CGEvent(source: nil)?.location
+    edgeIdleTicks = 0
+    let t = Timer(timeInterval: 0.033, repeats: true) { _ in pollEdge() }
+    t.tolerance = 0.008
+    RunLoop.main.add(t, forMode: .common)
+    edgePollTimer = t
+}
+
+func startEdgeMonitor() {
+    guard linkOpen, !remote, keyTap != nil, mouseTap != nil else { return }
+    if edgePollTimer != nil || edgeWakeMonitor != nil || mouseTapEnabled { return }
+    let loc = CGEvent(source: nil)?.location
+    edgePollLast = loc
+    if let loc, nearConfiguredEdge(loc, edgeArmMargin) {
+        setMouseTapEnabled(true)
+    } else {
+        installEdgeWakeMonitor()
+    }
+}
+
+func stopEdgeMonitor() {
+    stopEdgePoll()
+    removeEdgeWakeMonitor()
+}
+
+func pollEdge() {
+    guard linkOpen, !remote, keyTap != nil, mouseTap != nil else {
+        stopEdgeMonitor()
+        return
+    }
+    let loc = CGEvent(source: nil)?.location ?? edgePollLast ?? .zero
+    let prev = edgePollLast ?? loc
+    edgePollLast = loc
+
+    // Same re-arm rule as the tap fast path: once clear of every screen edge
+    // the cursor is allowed to cross on its next approach.
+    let nearAny = loc.x >= bounds.maxX - 1 || loc.x <= bounds.minX ||
+                  loc.y <= bounds.minY || loc.y >= bounds.maxY - 1
+    if !nearAny { armed = true }
+
+    if nearConfiguredEdge(loc, edgeArmMargin) {
+        // Close enough that the raw tap can take over immediately.
+        setMouseTapEnabled(true)
+        stopEdgePoll()
+    } else {
+        if loc != prev { edgeIdleTicks = 0 } else { edgeIdleTicks += 1 }
+        if edgeIdleTicks >= 10 {
+            stopEdgePoll()
+            installEdgeWakeMonitor()
+            return
+        }
+    }
+
+    // A fast flick can land exactly on the edge between two polls. The tap
+    // normally catches the raw outward delta first; this covers the gap.
+    guard nearAny, armed, NSEvent.pressedMouseButtons == 0 else { return }
+    let dx = loc.x - prev.x, dy = loc.y - prev.y
+    guard dx != 0 || dy != 0 else { return }
+    let atEdge: Bool
+    switch edge {
+    case .right:  atEdge = loc.x >= bounds.maxX - 1 && dx > 0
+    case .left:   atEdge = loc.x <= bounds.minX && dx < 0
+    case .top:    atEdge = loc.y <= bounds.minY && dy < 0
+    case .bottom: atEdge = loc.y >= bounds.maxY - 1 && dy > 0
+    }
+    guard atEdge else { return }
+    let fx = clamp((loc.x - bounds.minX) / bounds.width, 0, 1)
+    let fy = clamp((loc.y - bounds.minY) / bounds.height, 0, 1)
+    switch edge {
+    case .right:  enterRemote(x: 0, y: fy * H)
+    case .left:   enterRemote(x: W - 1, y: fy * H)
+    case .top:    enterRemote(x: fx * W, y: H - 1)
+    case .bottom: enterRemote(x: fx * W, y: 0)
+    }
+}
 
 let callback: CGEventTapCallBack = { _, type, event, _ in
     let pass = Unmanaged.passUnretained(event)
@@ -1854,8 +2008,15 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
         // macOS disables a tap whose callback stalled, and it re-associates the
         // mouse when it does. Re-enable the tap and re-freeze the pointer, but do
         // not warp: warping can re-associate again and start a feedback loop.
-        logLine("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabling")
-        if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+        // Deliberately disabling the mouse tap on hand-back also reports
+        // tapDisabledByUserInput; don't log that expected off-state every time.
+        if remote {
+            logLine("tap disabled (\(type == .tapDisabledByTimeout ? "timeout" : "user input")), re-enabling")
+        }
+        if let kt = keyTap { CGEvent.tapEnable(tap: kt, enable: true) }
+        if let mt = mouseTap, remote || mouseTapEnabled {
+            CGEvent.tapEnable(tap: mt, enable: true)
+        }
         if remote { CGAssociateMouseAndMouseCursorPosition(0) }
         return pass
     }
@@ -1889,6 +2050,14 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
             }
             keepCursorHidden()
             return nil
+        }
+        // Local mode only taps the mouse near the configured edge. Once the
+        // cursor leaves the edge band, switch the tap off again and go back to
+        // the zero-cost wake monitor; ordinary Mac mouse movement stays free.
+        if !nearConfiguredEdge(event.location, edgeArmRelease) {
+            setMouseTapEnabled(false)
+            installEdgeWakeMonitor()
+            return pass
         }
         // only plain moves start a crossing, never a drag in progress
         if type == .mouseMoved, tryEnter(loc: event.location, dx: dx, dy: dy) { return nil }
@@ -1982,27 +2151,50 @@ let callback: CGEventTapCallBack = { _, type, event, _ in
     }
 }
 
-let types: [CGEventType] = [
+let keyTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+let mouseTypes: [CGEventType] = [
     .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
     .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-    .otherMouseDown, .otherMouseUp, .scrollWheel, .keyDown, .keyUp, .flagsChanged,
+    .otherMouseDown, .otherMouseUp, .scrollWheel,
 ]
-let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+func eventMask(_ types: [CGEventType]) -> CGEventMask {
+    types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+}
+let keyMask = eventMask(keyTypes)
+let mouseMask = eventMask(mouseTypes)
 
 func installTap() -> Bool {
-    if tap != nil { return true }
-    guard let t = CGEvent.tapCreate(
-        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-        eventsOfInterest: mask, callback: callback, userInfo: nil) else {
-        logLine("event tap refused (permission missing?)")
-        return false
+    if keyTap == nil {
+        guard let t = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: keyMask, callback: callback, userInfo: nil) else {
+            logLine("event tap refused (permission missing?)")
+            return false
+        }
+        keyTap = t
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
     }
-    tap = t
-    let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
-    CGEvent.tapEnable(tap: t, enable: true)
+    if mouseTap == nil {
+        guard let t = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mouseMask, callback: callback, userInfo: nil) else {
+            logLine("event tap refused (permission missing?)")
+            return false
+        }
+        mouseTap = t
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+        // Local mode only turns this on near the configured edge or once Linux
+        // owns the pointer, so mouse movement costs nothing the rest of the time.
+        mouseTapEnabled = false
+        CGEvent.tapEnable(tap: t, enable: false)
+    } else if keyTap != nil, mouseTapEnabled {
+        CGEvent.tapEnable(tap: mouseTap!, enable: true)
+    }
     logLine("event tap installed")
-    return true
+    return keyTap != nil && mouseTap != nil
 }
 
 // A fresh .app has its own TCC identity, so the tap is denied until the user
@@ -2023,6 +2215,7 @@ if menuBar?.needsPermission == true {
         timer.invalidate()
         menuBar?.needsPermission = false
         menuBar?.refresh()
+        if linkOpen && !remote { startEdgeMonitor() }
         print("permission granted, event tap installed")
     }
 }

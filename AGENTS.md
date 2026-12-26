@@ -179,9 +179,19 @@ both ways            C <base64 utf8>                 clipboard text
 
 This took many iterations to get right. The invariants:
 
-1. **The event tap is a session tap** (`.cgSessionEventTap`, head insert, default
-   tap). Swallowing a move there does *not* stop the cursor by itself — only the
-   warp below does.
+1. **Two session taps, not one always-on tap** (both `.cgSessionEventTap`, head
+   insert, default tap). The key tap (`.keyDown/.keyUp/.flagsChanged`) is always
+   active so `Ctrl+Opt+Cmd` hotkeys work while local or disconnected. The mouse
+   tap (moves/drags/buttons/scroll) is a separate tap, enabled only while
+   `remote` or while the cursor is within `edgeArmMargin` (100 pt) of the
+   configured edge. While local, a zero-wakeup `NSEvent` global mouse-moved
+   monitor arms a 30 Hz cursor poll; entering the edge band enables the mouse
+   tap and stops the poll, leaving the band (in the callback) disables the tap
+   and reinstalls the monitor, and ten idle poll ticks (≈0.3 s) fall back to the
+   monitor. Do not make the mouse tap always-on: a session tap gets a callback
+   for every local mouse move, which is the sender's dominant CPU cost (≈16×
+   more CPU while moving the mouse locally). Swallowing a move there does *not*
+   stop the cursor by itself — only the warp below does.
 2. **`event.location` is the real pointer position. `CGEvent(source: nil)` returns
    the frozen/disassociated position and is useless for drift detection.** This was
    the bug that broke the freeze: a watchdog that compared `CGEvent(source: nil)`
@@ -211,6 +221,11 @@ This took many iterations to get right. The invariants:
    and the bytes on the wire both use `dx * speed`. Mixing raw counts into `rx`
    broke the return-edge mapping.
 8. **Edge crossing must not flap or stall**:
+   - The mouse tap is armed near the configured edge, so `tryEnter` gets every
+     raw move there. Separately, the 30 Hz local poll can enter directly when a
+     fast flick lands on the edge between ticks: it needs the cursor at the
+     configured edge, `armed == true`, buttons up, and outward position change
+     from the previous poll. (Typical approaches enable the tap before the edge.)
    - Enter: `tryEnter` needs the cursor at the configured edge, `armed == true`,
      and an outward delta (`dx > 0` for right, etc.) from the *unaccelerated*
      field, which stays non-zero while the cursor is pinned. Only a plain
@@ -385,6 +400,7 @@ actions to `systemctl --user` commands listed there.
 | Test writes the real config | pairing success saves host/port, so a `127.0.0.1` test repoints the installed app | always run tests with `GLIDE_CONFIG=/tmp/…`; restore `~/.config/glide/sender.json` afterwards |
 | `CGEvent(source: nil)` for drift | reports the frozen position → cursor follows the mouse invisibly | use `event.location`; never gate warping on `CGEvent(source: nil)` |
 | Integer mouse deltas | slow motion truncates to 0 → dead zone + stutter | use unaccelerated Double fields (170/171) |
+| Always-on mouse tap | every local mouse move invokes a session tap callback (~2.5% of a core at 1 kHz) | split key/mouse taps; enable the mouse tap only while remote or within 100 pt of the edge; local edge monitor falls back to a zero-wakeup NSEvent monitor (§6) |
 | Blocking `write()` in the tap | tap disabled → cursor free; menu freezes | serial `sendQueue`, tap re-enable handling |
 | Blocking connect/handshake on main | dead/wedged receiver beachballs the menu and disables the tap (`.tapDisabledByTimeout`) | `reconnectNow` off-main; 4 s connect + 5 s handshake deadline; never call `establish()` on main |
 | Failed reconnect while remote | pointer stays hidden/frozen, keys swallowed, `linkOpen == false` | release control (`leaveRemote` + `restorePointer`) before touching the socket |
@@ -407,7 +423,9 @@ discovered tailnet peers and their mode.
 
 **Checking the installed app**: compare `__TEXT,__text` hashes (see §3), check
 `~/Library/Logs/Glide.log` for `event tap installed` / `motion: udp` / `connected to`,
-and `lsof -a -p <pid> -i TCP` for the established connection.
+and `lsof -a -p <pid> -i TCP` for the established connection. For local mouse
+CPU, compare 6000 posted mouse moves with no edge approach; an always-on tap cost
+~0.16 CPU-s, the split tap ~0.01 CPU-s.
 
 **When the menu bar beachballs or the pointer freezes**: check
 `~/Library/Logs/Glide.log` first for `tap disabled (timeout)` or stalled-handshake
