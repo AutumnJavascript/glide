@@ -15,6 +15,7 @@ APP=Glide.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp sender "$APP/Contents/MacOS/glide"
+cp assets/Glide.icns "$APP/Contents/Resources/Glide.icns"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,6 +25,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleInfoDictionaryVersion</key> <string>6.0</string>
     <key>CFBundleName</key>                  <string>Glide</string>
     <key>CFBundleDisplayName</key>           <string>Glide</string>
+    <key>CFBundleIconFile</key>               <string>Glide.icns</string>
     <key>CFBundleIdentifier</key>            <string>dev.glide.sender</string>
     <key>CFBundleExecutable</key>            <string>glide</string>
     <key>CFBundlePackageType</key>           <string>APPL</string>

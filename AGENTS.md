@@ -29,8 +29,9 @@ spikes. UDP motion exists because of that path.
 |---|---|
 | `sender.swift` | The whole macOS side. Single file, top-to-bottom script style. |
 | `receiver.py` | The whole Linux side. Its **module docstring is the setup contract** (udev, systemd, pairing code file, desktop-menu commands). Read it. |
-| `build.sh` | Builds `./sender` and signs `Glide.app` with an Apple Development identity. |
+| `build.sh` | Builds `./sender` and signs `Glide.app` with an Apple Development identity; copies `assets/Glide.icns` into the bundle. |
 | `install.sh` | Build → sign → stop running copy → replace `/Applications/Glide.app` → relaunch. **This is the only deploy step.** |
+| `assets/` | App icon source (`glide-icon.svg`), 1024 px master (`Glide-1024.png`) and bundle icon (`Glide.icns`). |
 | `backup/` | Old snapshot, not current source. |
 | `d.md` | Untracked personal run notes; may contain live host/token. **Never commit it.** |
 | `Glide.app/` | Build output (gitignored). |
